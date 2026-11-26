@@ -63,6 +63,21 @@ Julia 1.12.6. The suite covers both built-in kernels, direction rescaling and
 degenerate ray cases, timestep conversion, ordered launches, and a
 non-square 2D user kernel. This workflow does not validate CUDA or Warp parity.
 
+Run the separate NVIDIA Warp CPU comparison from a Python 3.12 virtual
+environment (the Python packages are not JWarp runtime dependencies):
+
+```bash
+python -m pip install 'numpy==2.3.5' 'warp-lang==1.19.0'
+julia --project=. -e 'using Pkg; Pkg.instantiate()'
+python validation/warp_cpu.py
+```
+
+The runner checks constant-acceleration, semi-implicit Euler integration in
+both Float32 and Float64: an empty batch, a single particle, and 257 particles
+over five steps. It compares the final position and velocity from both CPU
+kernels with each other and with a closed-form result. It does not benchmark
+either implementation, establish parity for other APIs, or test CUDA.
+
 ## Julia API sample
 
 ```julia
