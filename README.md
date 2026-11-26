@@ -56,6 +56,13 @@ This package does *not* require the CUDA dependency for CPU use. Backend selecti
 is based on the array type; supported GPU backends require separate installation
 and compatible system drivers. This package has not been tested on GPU.
 
+## CPU compatibility checks
+
+The GitHub Actions CPU workflow runs `Pkg.test()` on the Julia 1.10 series and
+Julia 1.12.6. The suite covers both built-in kernels, direction rescaling and
+degenerate ray cases, timestep conversion, ordered launches, and a
+non-square 2D user kernel. This workflow does not validate CUDA or Warp parity.
+
 ## Julia API sample
 
 ```julia

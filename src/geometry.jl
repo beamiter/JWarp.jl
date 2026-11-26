@@ -45,28 +45,42 @@ end
     ray_sphere_hit(origin, direction, center, radius)
 
 Find the nearest non-negative ray parameter for a sphere intersection.
-Uses a quadratic equation; supports non-unit direction vectors.
+The direction need not be normalized. Multiplying it by a positive scale
+keeps the hit point and rescales `t` inversely, up to floating-point
+rounding. A zero or non-finite direction, or a non-finite hit parameter,
+returns a miss.
 """
 @inline function ray_sphere_hit(
     origin::Vec3{T}, direction::Vec3{T},
     center::Vec3{T}, radius::T,
 ) where {T<:AbstractFloat}
+    # Scale by the largest component before forming any squared norms. A
+    # nonzero direction can be far smaller than eps(T), or large enough that
+    # squaring it overflows. Divide components directly (no reciprocal of s).
+    scale = max(abs(direction.x), abs(direction.y), abs(direction.z))
+    isfinite(scale) && !iszero(scale) || return _ray_miss(T)
+    d = Vec3{T}(direction.x / scale, direction.y / scale, direction.z / scale)
     oc = origin - center
-    a = dot3(direction, direction)
-    a <= eps(T) && return _ray_miss(T)
-
-    b = T(2) * dot3(oc, direction)
+    a = dot3(d, d)
+    b = dot3(oc, d)
     c = dot3(oc, oc) - radius * radius
-    discriminant = b * b - T(4) * a * c
-    discriminant < zero(T) && return _ray_miss(T)
+    # Use the perpendicular component instead of subtracting two large
+    # axial terms in b^2 - a*c (the discriminant for the half-b form).
+    perpendicular = cross3(oc, d)
+    discriminant = a * (radius * radius) - dot3(perpendicular, perpendicular)
+    isfinite(discriminant) && discriminant >= zero(T) || return _ray_miss(T)
 
-    root = sqrt(max(discriminant, zero(T)))
-    inv_2a = inv(T(2) * a)
-    t_near = (-b - root) * inv_2a
-    t_far = (-b + root) * inv_2a
-    t = t_near >= zero(T) ? t_near : t_far
-    t < zero(T) && return _ray_miss(T)
+    # Stable quadratic roots: use their product for the root that would
+    # otherwise subtract nearly equal values. Handle the double root at 0.
+    q = -b - copysign(sqrt(discriminant), b)
+    u1 = q / a
+    u2 = iszero(q) ? u1 : c / q
+    near, far = minmax(u1, u2)
+    u = near >= zero(T) ? near : far
+    isfinite(u) && u >= zero(T) || return _ray_miss(T)
+    t = u / scale
+    isfinite(t) || return _ray_miss(T)
 
-    normal = normalize3(origin + direction * t - center)
+    normal = normalize3(oc + d * u)
     return RayHit{T}(true, t, normal)
 end

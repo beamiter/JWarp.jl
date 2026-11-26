@@ -7,6 +7,11 @@ using JWarp
     @inbounds out[i] = input[i] * input[i]
 end
 
+@kernel function row_col_kernel!(out, input)
+    i, j = @index(Global, NTuple)
+    @inbounds out[i, j] = input[i, j] + 10i + j
+end
+
 @testset "JWarp.jl proof of concept" begin
     @testset "Vec3 and geometry" begin
         a = Vec3f(1, 2, 3)
@@ -41,11 +46,57 @@ end
         @test isinf(miss.t)
     end
 
+    @testset "Ray direction scaling and boundary cases" begin
+        for T in (Float32, Float64)
+            makevec(x, y, z) = Vec3{T}(T(x), T(y), T(z))
+            center = makevec(0, 0, 0)
+            origin = makevec(-3, 0, 0)
+            for scale in T.((1e-30, 1e-4, 1, 1e30))
+                dir = makevec(scale, 0, 0)
+                hit = ray_sphere_hit(origin, dir, center, one(T))
+                @test hit.hit
+                @test hit.t ≈ T(2) / scale
+                @test (origin + dir * hit.t).x ≈ -one(T)
+                @test hit.normal == makevec(-1, 0, 0)
+            end
+            inside = ray_sphere_hit(center, makevec(2, 0, 0), center, one(T))
+            @test inside.hit && inside.t ≈ T(0.5)
+            @test inside.normal == makevec(1, 0, 0)
+            tangent = ray_sphere_hit(makevec(-3, 1, 0), makevec(2, 0, 0), center, one(T))
+            @test tangent.hit && tangent.t ≈ T(1.5)
+            @test tangent.normal == makevec(0, 1, 0)
+            boundary = ray_sphere_hit(makevec(0, 1, 0), makevec(2, 0, 0), center, one(T))
+            @test boundary.hit && iszero(boundary.t)
+            for dir in (center, makevec(-1, 0, 0), makevec(Inf, 0, 0), makevec(NaN, 0, 0),
+                        makevec(nextfloat(zero(T)), 0, 0))
+                miss = ray_sphere_hit(origin, dir, center, one(T))
+                @test !miss.hit && miss.t == T(Inf) && miss.normal == center
+            end
+        end
+    end
+
     @testset "User-defined kernel API (CPU)" begin
         input = Float32[1, 2, 3, 4]
         output = zeros(Float32, 4)
         launch!(square_kernel!, output, input; ndrange = 4, sync = true)
         @test output == Float32[1, 4, 9, 16]
+    end
+
+    @testset "CPU launch sizes and ordering" begin
+        for n in (0, 1, 257)
+            input = Float32.(1:n)
+            output = fill(-1f0, n)
+            scratch = similar(output)
+            @test launch!(square_kernel!, scratch, input; sync = false) === scratch
+            @test launch!(square_kernel!, output, scratch; sync = true) === output
+            @test output == input .^ 4
+        end
+
+        input = reshape(Float32.(1:15), 3, 5)
+        output = fill(-1f0, size(input))
+        launch!(row_col_kernel!, output, input; ndrange = size(input),
+                workgroupsize = 4, sync = true)
+        @test output == [input[i, j] + 10i + j for i in 1:3, j in 1:5]
     end
 
     @testset "Symplectic Euler integration (CPU)" begin
@@ -57,6 +108,12 @@ end
         @test all(p -> p.x ≈ 0.1f0 && p.y ≈ -0.098f0, x)
         @test all(p -> p.y ≈ -0.98f0, v)
         @test_throws DimensionMismatch integrate_particles!(x, v[1:10], a, 0.1f0)
+        before = (copy(x), copy(v))
+        @test isfinite(floatmax(Float64))
+        @test_throws ArgumentError integrate_particles!(x, v, a, floatmax(Float64); sync = true)
+        @test (x, v) == before
+        empty = Vec3f[]
+        @test_throws ArgumentError integrate_particles!(empty, empty, empty, floatmax(Float64))
     end
 
     @testset "Batched contacts (CPU)" begin

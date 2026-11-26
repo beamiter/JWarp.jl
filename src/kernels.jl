@@ -41,6 +41,7 @@ end
 
 Apply one semi-implicit Euler step to matching arrays of `Vec3{T}`.
 Mutates `positions` and `velocities` in place; returns both arrays.
+The timestep must be finite both before and after conversion to `T`.
 """
 function integrate_particles!(
     positions::AbstractVector{Vec3{T}},
@@ -52,9 +53,11 @@ function integrate_particles!(
     length(velocities) == n && length(accelerations) == n ||
         throw(DimensionMismatch("position, velocity and acceleration counts differ"))
     isfinite(dt) || throw(ArgumentError("dt must be finite"))
+    step = T(dt)
+    isfinite(step) || throw(ArgumentError("dt must remain finite in the particle element type"))
     n == 0 && return (positions, velocities)
 
-    launch!(_integrate_particles_kernel!, positions, velocities, accelerations, T(dt);
+    launch!(_integrate_particles_kernel!, positions, velocities, accelerations, step;
             ndrange = n, workgroupsize = workgroupsize, sync = sync)
     return positions, velocities
 end
