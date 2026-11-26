@@ -42,6 +42,10 @@ end
 Apply one semi-implicit Euler step to matching arrays of `Vec3{T}`.
 Mutates `positions` and `velocities` in place; returns both arrays.
 The timestep must be finite both before and after conversion to `T`.
+For a nonempty batch, the three arrays must not share storage that
+`Base.mightalias` can detect. Views of the same buffer may be rejected even
+when their ranges are disjoint. Use separate buffers for this operation.
+The generic `launch!` still permits intentional in-place kernels.
 """
 function integrate_particles!(
     positions::AbstractVector{Vec3{T}},
@@ -56,6 +60,15 @@ function integrate_particles!(
     step = T(dt)
     isfinite(step) || throw(ArgumentError("dt must remain finite in the particle element type"))
     n == 0 && return (positions, velocities)
+
+    # The two outputs are mutated concurrently. Even the read-only acceleration
+    # can race a different lane's write if it overlaps a shifted output view.
+    Base.mightalias(positions, velocities) &&
+        throw(ArgumentError("positions and velocities must not alias"))
+    Base.mightalias(positions, accelerations) &&
+        throw(ArgumentError("positions and accelerations must not alias"))
+    Base.mightalias(velocities, accelerations) &&
+        throw(ArgumentError("velocities and accelerations must not alias"))
 
     launch!(_integrate_particles_kernel!, positions, velocities, accelerations, step;
             ndrange = n, workgroupsize = workgroupsize, sync = sync)

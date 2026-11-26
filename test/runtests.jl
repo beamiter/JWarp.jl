@@ -116,6 +116,37 @@ end
         @test_throws ArgumentError integrate_particles!(empty, empty, empty, floatmax(Float64))
     end
 
+    @testset "Integrator rejects aliasing before writing (CPU)" begin
+        x = fill(Vec3f(1, 0, 0), 3)
+        v = fill(Vec3f(2, 0, 0), 3)
+        a = fill(Vec3f(3, 0, 0), 3)
+        before = (copy(x), copy(v), copy(a))
+        @test_throws ArgumentError integrate_particles!(x, x, a, 1f0)
+        @test_throws ArgumentError integrate_particles!(x, v, x, 1f0)
+        @test_throws ArgumentError integrate_particles!(x, v, v, 1f0)
+        @test (x, v, a) == before
+
+        storage = [Vec3f(i, 0, 0) for i in 1:4]
+        left = view(storage, 1:3)
+        right = view(storage, 2:4)
+        saved = copy(storage)
+        @test_throws ArgumentError integrate_particles!(left, right, a, 1f0)
+        @test_throws ArgumentError integrate_particles!(left, v, right, 1f0)
+        @test_throws ArgumentError integrate_particles!(x, left, right, 1f0)
+        @test storage == saved && (x, v, a) == before
+
+        empty = Vec3f[]
+        @test integrate_particles!(empty, empty, empty, 1f0) === (empty, empty)
+        @test integrate_particles!(view(x, :), view(v, :), view(a, :), 0.5f0; sync = true)[1] == x
+        @test x == fill(Vec3f(2.75, 0, 0), 3)
+        @test v == fill(Vec3f(3.5, 0, 0), 3)
+        @test a == before[3]
+
+        data = Float32[2, 3, 4]
+        @test launch!(square_kernel!, data, data; sync = true) === data
+        @test data == Float32[4, 9, 16]
+    end
+
     @testset "Batched contacts (CPU)" begin
         n = 100
         a = fill(Vec3f(0, 0, 0), n)
