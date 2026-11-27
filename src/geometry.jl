@@ -10,6 +10,17 @@
 @inline plane_sdf(point::Vec3{T}, unit_normal::Vec3{T}, offset::T) where {T} =
     dot3(point, unit_normal) - offset
 
+# Geometric normals distinguish an exact zero from any finite nonzero
+# displacement. Scale before squaring; component-wise division does not
+# overflow a reciprocal when the largest component is subnormal.
+@inline function _geometry_length_normal(v::Vec3{T}, zero_normal::Vec3{T}) where {T}
+    scale = max(abs(v.x), abs(v.y), abs(v.z))
+    iszero(scale) && return (zero(T), zero_normal)
+    scaled = Vec3{T}(v.x / scale, v.y / scale, v.z / scale)
+    length_scaled = norm3(scaled)
+    return (scale * length_scaled, scaled / length_scaled)
+end
+
 """
 Pairwise sphere contact. `normal` points from the center of A toward B.
 `signed_distance < 0` represents penetration. For coincident centers,
@@ -25,8 +36,8 @@ end
     center_b::Vec3{T}, radius_b::T,
 ) where {T<:AbstractFloat}
     diff = center_b - center_a
-    dist = norm3(diff)
-    normal = dist > eps(T) ? diff / dist : Vec3{T}(one(T), zero(T), zero(T))
+    fallback = Vec3{T}(one(T), zero(T), zero(T))
+    dist, normal = _geometry_length_normal(diff, fallback)
     return SphereContact{T}(dist - radius_a - radius_b, normal)
 end
 
@@ -48,7 +59,7 @@ Find the nearest non-negative ray parameter for a sphere intersection.
 The direction need not be normalized. Multiplying it by a positive scale
 keeps the hit point and rescales `t` inversely, up to floating-point
 rounding. A zero or non-finite direction, or a non-finite hit parameter,
-returns a miss.
+returns a miss. A hit with exactly zero radial displacement has a zero normal.
 """
 @inline function ray_sphere_hit(
     origin::Vec3{T}, direction::Vec3{T},
@@ -81,6 +92,6 @@ returns a miss.
     t = u / scale
     isfinite(t) || return _ray_miss(T)
 
-    normal = normalize3(oc + d * u)
+    _, normal = _geometry_length_normal(oc + d * u, zero(Vec3{T}))
     return RayHit{T}(true, t, normal)
 end

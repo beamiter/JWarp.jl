@@ -75,6 +75,54 @@ end
         end
     end
 
+    @testset "Geometry normals across scales" begin
+        for T in (Float32, Float64)
+            center = zero(Vec3{T})
+            x = Vec3{T}(one(T), zero(T), zero(T))
+            y = Vec3{T}(zero(T), one(T), zero(T))
+            small = eps(T) / T(2)
+            tiny = ldexp(one(T), T === Float32 ? -80 : -600)
+            large = inv(tiny)
+            for distance in (small, nextfloat(zero(T)), tiny, large)
+                other = y * distance
+                contact = sphere_sphere_contact(center, zero(T), other, zero(T))
+                swapped = sphere_sphere_contact(other, zero(T), center, zero(T))
+                @test contact.signed_distance == swapped.signed_distance == distance
+                @test contact.normal == y
+                @test swapped.normal == -y
+            end
+            for scale in (tiny, large)
+                diagonal = (x * T(3) + y * T(4)) * scale
+                contact = sphere_sphere_contact(center, zero(T), diagonal, zero(T))
+                @test contact.signed_distance ≈ T(5) * scale
+                @test contact.normal.x ≈ T(0.6)
+                @test contact.normal.y ≈ T(0.8)
+                @test norm3(contact.normal) ≈ one(T)
+            end
+            @test normalize3(y * small) == center
+
+            r = ldexp(one(T), T === Float32 ? -30 : -60)
+            origin = -x * (T(3) * r)
+            hit = ray_sphere_hit(origin, x, center, r)
+            @test hit.hit && hit.t == T(2) * r
+            @test origin + x * hit.t == -x * r
+            @test hit.normal == -x
+            point_hit = ray_sphere_hit(-x, x, center, zero(T))
+            @test point_hit.hit && point_hit.t == one(T) && point_hit.normal == center
+
+            far_hit = ray_sphere_hit(-x * T(8192), x, center, one(T))
+            @test far_hit.hit && far_hit.t == T(8191) && far_hit.normal == -x
+
+            distances = zeros(T, 2)
+            normals = fill(center, 2)
+            batch_sphere_contacts!(distances, normals,
+                                   fill(center, 2), zeros(T, 2),
+                                   [y * tiny, y * large], zeros(T, 2); sync = true)
+            @test distances == [tiny, large]
+            @test normals == [y, y]
+        end
+    end
+
     @testset "User-defined kernel API (CPU)" begin
         input = Float32[1, 2, 3, 4]
         output = zeros(Float32, 4)
