@@ -207,3 +207,5 @@ end
         @test all(==(Vec3f(1, 0, 0)), normals)
     end
 end
+
+include("warp_fixtures.jl")

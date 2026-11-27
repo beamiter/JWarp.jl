@@ -78,6 +78,15 @@ over five steps. It compares the final position and velocity from both CPU
 kernels with each other and with a closed-form result. It does not benchmark
 either implementation, establish parity for other APIs, or test CUDA.
 
+A smaller committed reference set checks four ordinary sphere contacts and
+a 3×5 coordinate-coded launch in `Pkg.test()`; these tests do not install or
+execute Python. To regenerate their CSVs with the pinned Warp CPU kernels:
+
+```bash
+python validation/generate_warp_fixtures.py
+git diff -- test/fixtures
+```
+
 ### Same-host CPU timing
 
 After the CPU parity setup above, run both drivers separately on the same
