@@ -78,6 +78,26 @@ over five steps. It compares the final position and velocity from both CPU
 kernels with each other and with a closed-form result. It does not benchmark
 either implementation, establish parity for other APIs, or test CUDA.
 
+### Same-host CPU timing
+
+After the CPU parity setup above, run both drivers separately on the same
+available CPU core (replace `0` below if that core is outside your affinity):
+
+```bash
+taskset -c 0 julia --threads=1 --project=. benchmarks/matched_cpu.jl
+taskset -c 0 python benchmarks/matched_cpu.py
+```
+
+The CSV rows report median and min/max microseconds per completed step over
+15 warmed samples. Both use resident AoS arrays, equivalent Float32/Float64
+steps and the same inputs. Reset and full numerical checks are outside each
+timer. Inputs and loop counts match; the Julia driver measures its public
+integration API (including alias/backend checks), while Warp uses its
+direct kernel launch. The 255/256/257 cases bracket a Julia workgroup
+boundary. This is host API wall time, not kernel-only, process startup, CPU
+thread scaling, or CUDA performance. Repeat in reversed order to check for
+host noise; capture CPU model, affinity and version information with results.
+
 ## Julia API sample
 
 ```julia
