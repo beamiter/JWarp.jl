@@ -1,0 +1,148 @@
+"""Count all forward triangle hits. A ray exactly on a shared edge may count both faces."""
+@inline function mesh_query_ray_count_intersections(m::Mesh{T}, p::Vec3{T}, d::Vec3{T}) where {T}
+    count = Int32(0)
+    for face in bvh_query_ray(m.bvh, p, d)
+        a, b, c = @inbounds _vertices(m.points, m.indices, face)
+        count += Int32(ray_triangle_hit(p, d, a, b, c).hit)
+    end
+    return count
+end
+
+@inline function _classify(q::MeshQueryPoint{T}, inside) where {T}
+    s = inside ? -one(T) : one(T)
+    return MeshQueryPoint(true, s, q.face, q.u, q.v, q.distance)
+end
+
+"""
+    mesh_query_point_sign_parity(mesh, p, max_dist=Inf, n_sample=1, perturbation_scale=0.1)
+
+Classify a closed surface independently of face orientation. Cast deterministic
+perturbations of the (1,1,1) ray. At least half the rays must hit an odd
+number of triangles. Prefer a positive, odd sample count to avoid ties.
+"""
+@inline function mesh_query_point_sign_parity(m::Mesh{T}, p::Vec3{T}, max_dist::Real=T(Inf),
+    n_sample::Integer=1, perturbation_scale::Real=T(0.1)) where {T}
+    q = mesh_query_point_no_sign(m, p, max_dist)
+    q.result || return q
+    rng = rand_init(42)
+    votes = 0
+    for _ in 1:n_sample
+        d = Vec3{T}(1) + T(2)*T(perturbation_scale)*Vec3{T}(sample_unit_cube(rng))
+        votes += isodd(mesh_query_ray_count_intersections(m, p, d))
+    end
+    return _classify(q, 2votes >= n_sample)
+end
+
+"""
+    mesh_winding_number(mesh, p)
+
+Generalized winding number from the signed solid angles of all triangles.
+An outward-oriented closed surface gives one inside and zero outside.
+Surface points are singular. The computation is linear in the face count.
+"""
+@inline function mesh_winding_number(m::Mesh{T}, p::Vec3{T}) where {T}
+    total, compensation = zero(T), zero(T)
+    for face in _winding_faces(m.bvh)
+        a, b, c = @inbounds _vertices(m.points, m.indices, face)
+        _collapsed(a, b, c) && continue
+        x, y, z = normalize(a-p), normalize(b-p), normalize(c-p)
+        numerator = dot(x, cross(y, z))
+        denominator = one(T) + dot(x, y) + dot(y, z) + dot(z, x)
+        # Accumulate signed half angles with compensation to reduce cancellation.
+        half_angle = atan(numerator, denominator) - compensation
+        updated = total + half_angle
+        compensation = (updated-total) - half_angle
+        total = updated
+    end
+    return total / T(2pi)
+end
+
+"""
+    mesh_query_point_sign_winding_number(mesh, p, max_dist=Inf, accuracy=2, threshold=0.5)
+
+Classify by the exact solid-angle sum over all faces. The accuracy parameter
+is accepted for compatibility and has no effect on the direct calculation.
+"""
+@inline function mesh_query_point_sign_winding_number(m::Mesh{T}, p::Vec3{T}, max_dist::Real=T(Inf),
+    accuracy::Real=2, threshold::Real=T(0.5)) where {T}
+    q = mesh_query_point_no_sign(m, p, max_dist)
+    q.result || return q
+    return _classify(q, mesh_winding_number(m, p) > T(threshold))
+end
+
+@inline function _corner_angle(a, b, c)
+    u, v, _ = _scaled_edges(b-a, c-a)
+    return atan(norm(cross(u, v)), dot(u, v))
+end
+
+@inline function _feature_angle(p::Vec3{T}, a, b, c, tolerance) where {T}
+    _within_radius(p-a, tolerance) && return _corner_angle(a, b, c)
+    _within_radius(p-b, tolerance) && return _corner_angle(b, c, a)
+    _within_radius(p-c, tolerance) && return _corner_angle(c, a, b)
+    if _within_radius(p-closest_point_segment(p, a, b), tolerance) ||
+       _within_radius(p-closest_point_segment(p, b, c), tolerance) ||
+       _within_radius(p-closest_point_segment(p, c, a), tolerance)
+        return T(pi)
+    end
+    return T(2pi)
+end
+
+"""
+    mesh_query_point_sign_normal(mesh, p, max_dist=Inf, epsilon=0.001)
+
+Classify using an angle-weighted pseudo-normal of the closest feature.
+The neighborhood radius is epsilon times the mean edge length of the
+closest triangle. Use consistent winding. Open surfaces have a local side
+but no globally defined interior.
+"""
+@inline function mesh_query_point_sign_normal(m::Mesh{T}, p::Vec3{T}, max_dist::Real=T(Inf),
+    epsilon::Real=T(0.001)) where {T}
+    q = mesh_query_point_no_sign(m, p, max_dist)
+    q.result || return q
+    a, b, c = @inbounds _vertices(m.points, m.indices, q.face)
+    hit = _barycentric(a, b, c, q.u, q.v)
+    tolerance = max(zero(T), T(epsilon)) * (norm(a-b)+norm(b-c)+norm(c-a))/T(3)
+    normal = zero(p)
+    for face in mesh_query_sphere(m, hit, tolerance)
+        u, v, w = @inbounds _vertices(m.points, m.indices, face)
+        _collapsed(u, v, w) && continue
+        nearest = closest_point_triangle(hit, u, v, w)
+        if face == q.face || _within_radius(hit-nearest.position, tolerance)
+            weight = _feature_angle(hit, u, v, w, tolerance)
+            normal += weight * _face_normal(u, v, w)
+        end
+    end
+    return _classify(q, dot(normal, p-hit) < 0)
+end
+
+struct _FarBounds{T}
+    center::Vec3{T}
+    min_dist::T
+end
+
+@inline function _intersects(b::AABB, q::_FarBounds)
+    # The farthest box corner gives an upper bound on the subtree distance.
+    delta = max.(abs.(b.lower-q.center), abs.(b.upper-q.center))
+    return norm(delta) >= q.min_dist
+end
+
+"""Farthest vertex of a nondegenerate face strictly beyond min_dist."""
+@inline function mesh_query_furthest_point_no_sign(m::Mesh{T}, p::Vec3{T}, min_dist::Real=0) where {T}
+    best = MeshQueryPoint{T}(false, 0, 0, 0, 0, T(Inf))
+    limit = T(min_dist)
+    i = _root(m.bvh)
+    while i != 0
+        face, i = _next_leaf(m.bvh, _FarBounds(p, limit), i)
+        face == 0 && break
+        a, b, c = @inbounds _vertices(m.points, m.indices, face)
+        _collapsed(a, b, c) && continue
+        da, db, dc = norm(a-p), norm(b-p), norm(c-p)
+        far = max(da, db, dc)
+        if far > limit || (far == limit && face < best.face)
+            u, v = T(far == da), T(far != da && far == db)
+            best = MeshQueryPoint{T}(true, 0, face, u, v, far)
+            limit = far
+        end
+    end
+    return best
+end

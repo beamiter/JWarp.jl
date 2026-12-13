@@ -1,109 +1,121 @@
-# JWarp.jl (v0.1.0 proof-of-concept)
+# JWarp.jl
 
-**An independent Julia-native, NVIDIA Warp-inspired kernel + spatial computing prototype.**
+JWarp is an independent Julia toolkit for writing CPU and GPU kernels, querying
+geometry, and differentiating numerical computations. The long-term goal is
+functional coverage of [NVIDIA Warp](https://nvidia.github.io/warp/stable/) in
+Julia. Porting a Warp program still requires changes to its source. JWarp is
+unaffiliated with NVIDIA and uses its own implementations on top of
+[KernelAbstractions.jl](https://juliagpu.github.io/KernelAbstractions.jl/).
 
-This is **not** NVIDIA Warp, not a port of its source, not an implementation of
-all Warp APIs, and not affiliated with NVIDIA. This starter library is designed
-as a foundation for future differentiable geometry, contact, and robotics work.
+## Run locally
 
-## What works in the source code
-
-- Warp-style GPU/CPU kernel authoring with `@kernel`, `@index` and `launch!`
-  using the existing Julia package `KernelAbstractions.jl`.
-- `Vec3{T}` / `Vec3f` immutable, GPU-friendly vector arithmetic.
-- One-kernel batched symplectic-Euler particle stepping.
-- One-kernel batched sphere/sphere signed distance and normals.
-- Geometric primitives: sphere/plane SDF, analytic sphere SDF gradient,
-  ray/sphere intersection.
-- CPU-focused tests; optional CUDA example.
-
-**Execution status (2026-10-27):** Validated on Linux with Julia 1.12.6 and
-KernelAbstractions 0.9.42. `Pkg.test()` passes all 26 CPU assertions; both CPU
-examples and the CPU smoke benchmark run successfully. All nine Julia files
-parse, and `Test.detect_ambiguities(JWarp; recursive=true)` reports no method
-ambiguities. Julia 1.10 compatibility has not yet been tested. GPU kernel
-compilation and CUDA execution remain unvalidated because the validation host
-has no working NVIDIA driver. This is still an early proof of concept.
-
-## Quick start
-
-Install Julia 1.10+ on your system, then clone and test the package:
+Use Julia 1.10 or later. From a checkout run
 
 ```bash
-git clone https://github.com/beamiter/JWarp.jl.git
-cd JWarp.jl
 julia --project=. -e 'using Pkg; Pkg.instantiate(); Pkg.test()'
-julia --project=. examples/particles_cpu.jl
-julia --project=. examples/contact_cpu.jl
+julia --project=. examples/mesh_queries.jl
+julia --project=. examples/fit_radii.jl
+julia --project=. examples/fem_poisson.jl
 ```
 
-To install directly into another Julia environment (the package is not yet
-registered in General):
+To use this checkout from a different Julia environment, run
+`using Pkg; Pkg.develop(path="/path/to/JWarp.jl")` there. The CPU package
+has no Python, CUDA or Enzyme dependency.
 
-```julia
-using Pkg
-Pkg.add(url="https://github.com/beamiter/JWarp.jl", rev="master")
-```
-
-GPU example (NVIDIA with compatible drivers):
-
-```bash
-julia --project=. -e 'using Pkg; Pkg.add("CUDA")'
-julia --project=. examples/particles_cuda.jl
-```
-
-This package does *not* require the CUDA dependency for CPU use. Backend selection
-is based on the array type; supported GPU backends require separate installation
-and compatible system drivers. This package has not been tested on GPU.
-
-## Julia API sample
+## Write a kernel
 
 ```julia
 using JWarp
 
-@kernel function scale_kernel!(output, input, factor)
+@kernel function advance!(x, velocity, dt, next)
     i = @index(Global, Linear)
-    @inbounds output[i] = factor * input[i]
+    @inbounds next[i] = x[i] + velocity[i] * dt
 end
 
-input = Float32[1, 2, 3, 4]
-output = similar(input)
-launch!(scale_kernel!, output, input, 2f0; sync=true)
-@assert output == Float32[2, 4, 6, 8]
-
-x = fill(Vec3f(0, 0, 0), 100_000)
-v = fill(Vec3f(1, 0, 0), 100_000)
-a = fill(Vec3f(0, -9.81f0, 0), 100_000)
-integrate_particles!(x, v, a, 0.01f0; sync=true)
+x = fill(Vec3f(0), 1025)
+velocity = fill(Vec3f(1, 0, 0), length(x))
+next = similar(x)
+launch!(advance!; dim=length(x), inputs=(x, velocity, 0.25f0),
+        outputs=(next,), sync=true)
+@assert first(next) == Vec3f(0.25, 0, 0)
 ```
 
-## Important limitations
+Kernel indices, mesh face IDs and sparse storage indices start at **one**.
+The keyword form passes inputs first and returns the output tuple. For kernels
+written with the destination first, use `launch!(kernel, dest, args...)` and
+the default range is `length(dest)`. A multidimensional range works with
+`@index(Global, NTuple)`. The first array selects the backend. On CUDA,
+keep arrays on the current device and use `sync=true` when the host must wait.
+For repeated work, `Launch` prepares a reusable command. Register an
+immutable struct with `@kernel_struct` to pass related arrays together.
+See the [porting examples](docs/COMPATIBILITY.md#execution).
 
-- **No general automatic differentiation / tape / backward kernels yet.**
-  `sphere_sdf_gradient` is an analytic special case, not a general AD system.
-- No BVH, triangle mesh, hash grid, sparse linear algebra, FEM, physics engine,
-  G1 solver, automatic contact Jacobians, tile programming or CUDA graph capture.
-- `Vec3` array layout is AoS, not yet optimized against a SoA representation.
-- `launch!` checks backend *types*, not the exact device ID of every array;
-  use arrays on one device and do not mix CPU/device arrays.
-- Geometry degenerate-case conventions are deliberately simple.
-- `@kernel` is a re-export of KernelAbstractions, *not* a new compiler.
+## Query geometry and differentiate a loss
 
-## Scope
+```julia
+using JWarp
 
-The long-term goal is to capture Warp's **programming experience** in Julia,
-not to reproduce Warp's implementation. NVIDIA's Newton is the higher-level
-simulation engine built on Warp; physics-engine functionality is a separate
-project layer. See `docs/ROADMAP.md` for planned milestones and validation gates.
+mesh = Mesh([Vec3f(0), Vec3f(1,0,0), Vec3f(0,1,0)], [(1,2,3)])
+p = [Vec3f(0.25, 0.25, 2)]
+distances = zeros(Float32, length(p))
+loss = zeros(Float32, 1)
+tape = Tape()
+record!(tape) do
+    batch_mesh_distances!(distances, mesh, p; signed=false)
+    array_sum!(loss, distances)
+end
+backward!(tape, loss)
+@assert only(loss) == 2f0
+@assert only(gradient(tape, p)) == Vec3f(0,0,1)
+@assert sum(gradient(tape, mesh.points)) == Vec3f(0,0,-1)
+```
 
-## Upstream dependencies / design references
+Particle integration, sphere contacts, mesh distances and rays, volume
+and texture sampling, indexed transfers, reductions, scans, matrix products,
+P1 finite elements and SPD solves have built-in forward and reverse rules.
+Import Enzyme to differentiate user-defined independent per-index kernels. Gradients
+refer to the start of the recording. See the [differentiation guide](docs/AD.md)
+for replay, checkpointing and limitations.
 
-- https://nvidia.github.io/warp/
-- https://juliagpu.github.io/KernelAbstractions.jl/
-- https://cuda.juliagpu.org/stable/
-- https://enzymead.github.io/Enzyme.jl/stable/
-- https://newton-physics.github.io/newton/
+## Find a starting point
+
+| Task | Entry points | Example |
+| --- | --- | --- |
+| Step particles and evaluate contacts | `Vec3SoA`, `integrate_particles!`, `batch_sphere_contacts!` | [Particles](examples/particles_cpu.jl), [contacts](examples/contact_cpu.jl) |
+| Work with rotations and motion | `Quatf`, `Transformf`, `SpatialVectorf`, `transform_twist` | [Pose tests](test/math.jl) |
+| Compute link velocities and generalized forces | `SpatialJacobianPlan`, `spatial_jacobian`, `spatial_inertia`, `spatial_mass` | [Two-link mechanism](examples/articulation.jl) |
+| Raycast and find nearest surfaces | `BVH`, `Mesh`, `refit!`, `mesh_query_point`, `mesh_query_ray` | [Mesh queries](examples/mesh_queries.jl) |
+| Find touching or overlapping mesh faces | `intersect_tri_tri`, `mesh_intersections`, `count_mesh_intersections!` | [Moving probe](examples/mesh_intersections.jl) |
+| Find particle neighbors | `HashGrid`, `hash_grid_query`, `rebuild!`, `count_neighbors!` | [Neighbors](examples/neighbors.jl) |
+| Sample fields on a dense or sparse grid | `Volume`, `IndexVolume`, `volume_field`, `volume_sample_world_grad`, `batch_volume_sample!` | [Shared topology](docs/COMPATIBILITY.md#volumes) |
+| Filter texture data | `Texture1D`, `Texture2D`, `Texture3D`, `texture_sample_grad`, `batch_texture_sample!` | [Camera calibration](examples/fit_camera.jl) |
+| Gather or accumulate at repeated indices | `IndexPlan`, `IndexedArray`, `array_gather!`, `array_scatter_add!` | [Recover sphere radii](examples/fit_radii.jl) |
+| Process arrays | `array_sum!`, `array_inner!`, `array_scan!`, `sort_pairs!`, `runlength_encode!` | [Array tests](test/arrays.jl) |
+| Factor small matrices or multiply batches | `svd2`, `svd3`, `eig3`, `qr3`, `tile_matmul!` | [Factorization tests](test/factorizations.jl), [tiles](test/tiles.jl) |
+| Assemble and solve systems | `bsr_from_triplets`, `bsr_mm`, `cg!`, `cr!`, `bicgstab!`, `gmres!`, `P1Space` | [Finite differences](examples/poisson.jl), [finite elements](examples/fem_poisson.jl) |
+| Fit parameters | `Tape`, `backward!`, `jvp`, `solve_spd!`, `Adam`, `SGD` | [Material coefficients](examples/fit_material.jl), [source](examples/fit_source.jl), [velocity](examples/fit_velocity.jl) |
+| Generate thread-local samples | `rand_init`, `randf`, `sample_triangle`, `sample_unit_sphere` | [Sampling tests](test/random.jl) |
+
+## Optional CUDA and Enzyme tests
+
+On Linux or macOS a disposable Julia project keeps optional packages out of
+the repository's Project.toml. The CUDA commands require an NVIDIA GPU and
+compatible driver. Omit CUDA and `--cuda` for CPU differentiation.
+
+```bash
+envdir=$(mktemp -d)
+julia --project="$envdir" -e 'using Pkg; Pkg.develop(path=pwd()); Pkg.add(["CUDA","Enzyme"])'
+julia --project="$envdir" test/cuda.jl
+julia --project="$envdir" test/enzyme.jl --cuda
+julia --project="$envdir" examples/fit_velocity.jl --cuda
+```
+
+See [validation](docs/VALIDATION.md) for live Python Warp comparisons,
+timing methodology and tested versions. See [compatibility](docs/COMPATIBILITY.md)
+for API mappings and [the roadmap](docs/ROADMAP.md) for gaps. The current
+scope is kernels, geometry and numerics. Full simulation engines and robot
+models sit above this layer.
 
 ## License
 
-MIT license for this original proof-of-concept source.
+[MIT](LICENSE)

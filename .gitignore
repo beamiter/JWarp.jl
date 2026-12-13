@@ -7,6 +7,9 @@ Manifest-v*.toml
 
 # Local environments, editor metadata and temporary files.
 .julia/
+.venv/
+__pycache__/
+.ruff_cache/
 .DS_Store
 *.log
 *~

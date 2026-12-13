@@ -1,48 +1,63 @@
-# JWarp roadmap — independent Julia implementation
+# Roadmap toward Warp workload compatibility
 
-## P0: executable architecture (this prototype)
-- [x] Portable `@kernel` and `@index` surface via KernelAbstractions.jl.
-- [x] `launch!` dispatching by array backend.
-- [x] GPU-compatible `isbits` vector math.
-- [x] CPU/GPU-shaped particle integration and batched sphere contact kernels.
-- [x] Signed distance, sphere contact, analytic SDF gradient, ray/sphere query.
-- [x] CPU tests and optional CUDA example.
-- [x] Run Julia test suite (26 CPU assertions pass on Julia 1.12.6, 2026-10-27).
-- [ ] Actually run CUDA parity tests on a supported NVIDIA GPU.
+The goal is to port real [Warp](https://nvidia.github.io/warp/stable/)
+workloads to Julia with predictable semantics and measured performance.
+Use the [porting guide](COMPATIBILITY.md) for supported operations and the
+[validation notes](VALIDATION.md) for reproducible checks. A passing example
+covers its documented inputs. It does not imply full module or ABI compatibility.
 
-## P1: correctness, performance and core ergonomics
-- CPU/GPU correctness and regression CI; AMDGPU and Metal smoke tests.
-- Strict checks for array device IDs, aliasing and numerical dtype handling.
-- Structure-of-arrays (SoA) layout in addition to AoS `Vec3`.
-- Configurable stream, asynchronous launch and graph capture pathways.
-- Defined errors / fallback behavior for coincident or degenerate geometry.
-- GPU benchmarks against equivalent NVIDIA Warp kernels on identical hardware.
+## Implemented here
 
-## P2: differentiable kernels
-- Integrate Enzyme.jl, starting with side-effect-safe scalar kernels.
-- Controlled reverse-mode through mutation and multiple kernel launches.
-- Finite-difference gradient checks; contact non-smoothness conventions.
-- Trajectory gradients, checkpointing and gradient memory analysis.
+| Area | Working subset | Verification |
+| --- | --- | --- |
+| Kernel runtime | Multidimensional launches, reusable commands, nested arguments, AoS and SoA, scalar atomics, optional CUDA streams and native graph capture | [Portable suite](../test/portable.jl), [CUDA tests](../test/cuda.jl) |
+| Math | Small vectors and matrices, QR, signed SVD, symmetric eigensystems, quaternions, Euler sequences, rigid poses, twists, wrenches, articulated Jacobians and mass matrices | [Decompositions](../test/factorizations.jl), [rotations](../test/math.jl) |
+| Geometry | Analytic primitives, stackless BVH traversal, triangle mesh projection, ray hits, sign methods, mesh intersections, hash grids, dense and sparse affine volumes with shared topology | [Exhaustive mesh checks](../test/mesh_queries.jl), [hash grids](../test/hashgrid.jl), [volumes](../test/volume.jl) |
+| Textures | Software sampling in one to three dimensions, integer normalization, addressing modes, mip levels and derivatives | [Sampling tests](../test/texture.jl), [camera calibration](../examples/fit_camera.jl) |
+| Numerics | Scalar CSR and BSR operations, iterative solves, reductions, scans, pair sorting, local-memory matrix products, anisotropic P1 cell and boundary assembly | [Krylov tests](../test/krylov.jl), [array utilities](../test/arrays.jl), [Poisson refinement](../examples/fem_poisson.jl) |
+| Differentiation | Mutable trajectories with checkpointing, reverse products and forward directions, explicit rules for repeated indexing, spatial and numerical operations, SGD and Adam | [Enzyme tests](../test/enzyme.jl), [implicit solve](../test/implicit.jl), [source fitting](../examples/fit_source.jl) |
 
-## P3: spatial / numerical primitives
-- Triangle mesh closest-point and raycast; BVH, spatial hash grid.
-- Quaternions, transforms, articulated dynamics and spatial Jacobians.
-- BSR/CSR sparse operators, matrix-free CG, reductions and atomics.
-- Tile programming where backend support is sufficiently mature.
+## Priorities for the next iterations
 
-## P4: robot / contact simulation tools (higher-level project)
-- Batch FK, IK, retargeting and contact-pair assembly.
-- Smooth vs hard-contact solver variants; explicit constraint audits.
-- G1 motion test cases: feet, palm, knee, and seated contacts.
-- Native dynamics solver interface with deterministic reproduction.
+1. **Compatibility and continuous testing.** Expand the [live Warp comparisons](../test/warp/)
+   with real application traces, multiple mesh scales and boundary cases.
+   Add CPU regression CI across supported Julia versions and a separate CUDA
+   runner. Include tests on two devices and smoke tests for AMDGPU and Metal.
+   Track compilation, CUDA pool peaks, small launches and synchronized
+   throughput across releases using the [benchmarks](../benchmarks/).
+2. **Scale changing topologies.** Improve spatial ordering within large
+   groups and accelerate winding queries. Benchmark dynamic rebuild,
+   traversal, grouping and sparse fill-in separately. Reduce temporary
+   storage for symbolic operations and reuse allocations for graph capture.
+3. **Differentiation coverage.** Extend gradients to aliased views with
+   well-defined lifetimes, cross-worker dependencies, changing sparsity
+   patterns and nonlinear solves. Add more gradient comparisons at multiple
+   precisions and document conventions at nonsmooth features. Evaluate
+   checkpoint policies for workloads with changing buffer sizes.
+4. **Kernel and data interoperability.** Extend tile operations and tensor-core
+   paths. Add stream and event interoperability with other Julia GPU libraries,
+   array exchange, and file interchange for native Warp geometry and volume
+   assets. Develop examples for interoperating with external kernels.
+5. **Spatial computing and FEM.** Extend spatial operators to
+   moving joint frames and add broader collision queries, higher-order finite
+   elements, mixed spaces and variational forms. Require convergence
+   tests under mesh refinement and independent reference solutions.
 
-## Key principle
-JWarp must remain a kernel / geometry / numerics foundation; a physics
-engine comparable to Newton is a separate higher-level scope.
+## Acceptance criteria
 
-## Performance and reliability acceptance gates
-1. CPU suite green and CUDA numerical parity within documented tolerances.
-2. No known race conditions in GPU integration and contact workloads.
-3. Enzyme gradient checks against numerical finite differences before AD claims.
-4. Benchmark warm and cold paths separately; synchronize for GPU timings.
-5. Record hardware / driver / Julia / backend versions for every result.
+- Keep the CPU installation functional without optional GPU or AD packages.
+- Check every portable operation using shared CPU and GPU test cases where
+  hardware is available. Preserve the v0.1 regression fixtures.
+- Test invalid inputs, degeneracies and partial workgroups. State which inputs
+  are assumed valid inside device code and which are checked by the host.
+- Verify derivative claims with independent formulas or numerical differences.
+  Compare directional derivatives with adjoints and test repeated replay.
+- Compare matching workloads with recorded versions, precision, dimensions,
+  memory layout, warm-up and synchronization. Separate first-launch costs.
+
+## Scope of downstream simulation
+
+JWarp provides kernel, geometry and numerical building blocks. Higher-level
+projects can compose them into forward and inverse kinematics, contact pair
+assembly, constrained solvers and G1 motion validation. Robot models, a full
+physics engine and asset-specific tests belong in that downstream layer.
