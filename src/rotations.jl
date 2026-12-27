@@ -4,7 +4,7 @@
 Quaternion in vector-first, scalar-last order. Rotation functions assume unit
 quaternions and angles in radians. Use `one(Quatf)` for the identity rotation.
 """
-struct Quat{T<:AbstractFloat} <: AbstractVec{4,T}
+struct Quat{T<:_VecScalar} <: AbstractVec{4,T}
     x::T
     y::T
     z::T
@@ -15,7 +15,7 @@ const Quatf, Quatd = Quat{Float32}, Quat{Float64}
 
 Quat(x::Real, y::Real, z::Real, w::Real) = Quat(promote(float(x), float(y), float(z), float(w))...)
 @inline Quat(v::Vec3{T}, w::Real) where {T} = Quat{T}(v.x, v.y, v.z, w)
-@inline Quat{T}(v::Vec3, w::Real) where {T<:AbstractFloat} = Quat{T}(v.x, v.y, v.z, w)
+@inline Quat{T}(v::Vec3, w::Real) where {T<:_VecScalar} = Quat{T}(v.x, v.y, v.z, w)
 @inline _xyz(q::Union{Quat{T},Vec4{T}}) where {T} = Vec3{T}(q.x, q.y, q.z)
 """Identity rotation with scalar component one. The default component type is Float32."""
 @inline quat_identity(::Type{T}=Float32) where {T} = Quat{T}(0, 0, 0, 1)
@@ -38,8 +38,9 @@ end
 """Rotate v by the unit quaternion q."""
 @inline function quat_rotate(q::Quat{T}, v::Vec3{T}) where {T}
     u = _xyz(q)
-    t = T(2) * cross(u, v)
-    return v + q.w * t + cross(u, t)
+    # This extension away from the unit sphere agrees with Warp when all
+    # four quaternion components are independent differentiation variables.
+    return (T(2)*q.w*q.w - one(T))*v + (T(2)*dot(u, v))*u + (T(2)*q.w)*cross(u, v)
 end
 """Undo the rotation of a unit quaternion."""
 @inline quat_rotate_inv(q::Quat, v::Vec3) = quat_rotate(quat_inverse(q), v)
@@ -182,11 +183,13 @@ end
 """Convert a unit quaternion to a 3×3 rotation matrix."""
 @inline function quat_to_matrix(q::Quat{T}) where {T}
     x, y, z, w = q.x, q.y, q.z, q.w
-    o = one(T)
+    # Each column is quat_rotate applied to one basis vector, including
+    # when differentiating with respect to the four unconstrained entries.
+    d = T(2)*w*w - one(T)
     return Mat33{T}(
-        o - 2*(y*y + z*z), 2*(x*y + z*w), 2*(x*z - y*w),
-        2*(x*y - z*w), o - 2*(x*x + z*z), 2*(y*z + x*w),
-        2*(x*z + y*w), 2*(y*z - x*w), o - 2*(x*x + y*y),
+        d + T(2)*x*x, 2*(x*y + z*w), 2*(x*z - y*w),
+        2*(x*y - z*w), d + T(2)*y*y, 2*(y*z + x*w),
+        2*(x*z + y*w), 2*(y*z - x*w), d + T(2)*z*z,
     )
 end
 
@@ -210,14 +213,14 @@ end
 end
 
 """Rigid transformation with translation `p` and unit quaternion `q`."""
-struct Transform{T<:AbstractFloat}
+struct Transform{T<:_VecScalar}
     p::Vec3{T}
     q::Quat{T}
 end
 
 const Transformf, Transformd = Transform{Float32}, Transform{Float64}
 @inline Transform() = Transformd()
-@inline Transform{T}() where {T<:AbstractFloat} = transform_identity(T)
+@inline Transform{T}() where {T<:_VecScalar} = transform_identity(T)
 """Rigid identity transform with zero translation. The default component type is Float32."""
 @inline transform_identity(::Type{T}=Float32) where {T} = Transform(zero(Vec3{T}), quat_identity(T))
 @inline Base.one(::Type{Transform{T}}) where {T} = transform_identity(T)

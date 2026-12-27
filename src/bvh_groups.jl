@@ -3,10 +3,11 @@
 struct _GroupIndex{I<:AbstractVector{Int32}}
     labels::I
     sorted::I
+    order::I
     width::Int
 end
 Adapt.@adapt_structure _GroupIndex
-_buffers(index::_GroupIndex) = (index.labels, index.sorted)
+_buffers(index::_GroupIndex) = (index.labels, index.sorted, index.order)
 
 _group_index(boxes, ::Nothing) = nothing
 function _group_index(boxes, groups::AbstractVector{<:Integer})
@@ -24,9 +25,11 @@ function _group_index(boxes, groups::AbstractVector{<:Integer})
         throw(ArgumentError("group labels must fit Int32"))
     labels = similar(boxes, Int32, n)
     copyto!(labels, Int32.(source))
-    sorted = copy(labels)
-    isempty(sorted) || sort!(sorted)
-    return _GroupIndex(labels, sorted, iszero(n) ? 1 : prevpow(2, n))
+    # This permutation is independent of geometry. Every rebuild can reuse
+    # the original item order within each label.
+    order = iszero(n) ? similar(labels) : Int32.(sortperm(labels))
+    sorted = iszero(n) ? similar(labels) : labels[order]
+    return _GroupIndex(labels, sorted, order, iszero(n) ? 1 : prevpow(2, n))
 end
 
 # A complete heap can have leaves at two consecutive levels. The deeper
@@ -42,12 +45,17 @@ end
 # Testing the key is essential when a rejected internal node's escape link
 # jumps past the last leaf of a group.
 @inline _path_key(i) = UInt32(i) << leading_zeros(UInt32(i))
+# Fill the bits below this path with ones to get the interval's upper
+# endpoint. An aggregate may only be used when the entire subtree fits.
+@inline _path_end(i) = ~(~UInt32(i) << leading_zeros(UInt32(i)))
 struct _GroupWindow
     start::Int32
     last::UInt32
 end
 @inline _within_group(::Union{Nothing,_GroupIndex}, i) = true
 @inline _within_group(window::_GroupWindow, i) = _path_key(i) <= window.last
+@inline _within_subtree(::Union{Nothing,_GroupIndex}, i) = true
+@inline _within_subtree(window::_GroupWindow, i) = _path_end(i) <= window.last
 @inline _group_start(::Union{Nothing,_GroupIndex}) = Int32(1)
 @inline _group_start(window::_GroupWindow) = window.start
 
@@ -80,7 +88,7 @@ end
             last_leaf = _leaf_at_rank(n, b.groups.width, stop)
             # Climb to the highest ancestor with this same leftmost leaf.
             start = first_leaf >> trailing_zeros(first_leaf)
-            return _GroupWindow(start, _path_key(last_leaf))
+            return _GroupWindow(start, _path_end(last_leaf))
         end
     end
     return _GroupWindow(Int32(0), UInt32(0))

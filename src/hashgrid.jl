@@ -4,6 +4,7 @@
 Build a spatial hash grid on the points' backend. The optional three bucket
 counts `dims` control memory and hash collisions, independently of cell width.
 A vector of Int32 group IDs can be shared with the grid to separate batches.
+Keep that vector at its original length.
 Call `rebuild!` when positions change. Nonfinite points are omitted from
 queries. They retain their IDs in the sorted order.
 """
@@ -20,7 +21,10 @@ end
 Adapt.@adapt_structure HashGrid
 get_backend(g::HashGrid) = get_backend(g.keys)
 Base.length(g::HashGrid) = length(g.keys)
-_buffers(g::HashGrid) = (g.keys, g.cells, g.starts, g.stops, _buffers(g.groups)...)
+function _buffers(g::HashGrid)
+    g.groups === nothing || _check_lengths(length(g), g.groups)
+    return (g.keys, g.cells, g.starts, g.stops, _buffers(g.groups)...)
+end
 
 function HashGrid(points::AbstractVector{Vec3{T}}, cell_width::Real;
     dims=ntuple(_ -> max(1, ceil(Int, cbrt(length(points)))), 3),
@@ -91,15 +95,24 @@ end
 
 """Rebuild a grid for the same number of points, preserving its allocated storage."""
 function rebuild!(g::HashGrid{T}, points::AbstractVector{Vec3{T}}; sync=false, stream=nothing) where {T}
-    _check_lengths(length(g), points)
+    return _rebuild_grid!(g, points, nothing, sync, stream)
+end
+
+function _rebuild_grid!(g, points, work, sync, stream)
+    _check_spatial_points(length(g), points)
     backend = get_backend(g)
     _check_backend(backend, g, points)
     _with_stream(backend, stream) do
+        work === nothing || _check_noalias(work, g, points)
         fill!(g.starts, Int32(1))
         fill!(g.stops, Int32(0))
-        launch!(_hash_points!, g.keys, g.cells, points, g.cell_width, g.dims)
-        isempty(g.keys) || sort!(g.keys)
-        launch!(_bucket_ranges!, g.starts, g.stops, g.keys; ndrange=length(g), sync)
+        launch!(_hash_points!, g.keys, g.cells, points, g.cell_width, g.dims; tape=nothing)
+        if work === nothing
+            isempty(g.keys) || sort!(g.keys)
+        else
+            _sort_inplace!(g.keys, work)
+        end
+        launch!(_bucket_ranges!, g.starts, g.stops, g.keys; ndrange=length(g), sync, tape=nothing)
     end
     return g
 end
@@ -147,6 +160,10 @@ end
 @inline function Base.iterate(q::_GridQuery, state=(Int32(0), Int32(1), Int32(0)))
     bucket, pos, last = state
     g = q.grid
+    # A host iterator can outlive a resize of its shared label vector.
+    if q.group !== nothing && g.groups !== nothing && length(g.groups) != length(g)
+        return nothing
+    end
     nx, ny, nz = q.span
     @inbounds while true
         while pos <= last
@@ -187,7 +204,8 @@ end
 function count_neighbors!(counts::AbstractVector{<:Union{Int32,Int64}}, g::HashGrid{T},
     points::AbstractVector{Vec3{T}}, radius::Real; include_self=false,
     workgroupsize=256, sync=false, stream=nothing) where {T}
-    _check_lengths(length(g), counts, points)
+    _check_lengths(length(g), counts)
+    _check_spatial_points(length(g), points)
     _check_writable(counts)
     return _with_stream(get_backend(counts), stream) do
         _check_noalias(counts, g, points)

@@ -13,6 +13,40 @@ end
     return MeshQueryPoint(true, s, q.face, q.u, q.v, q.distance)
 end
 
+# Resolve the sign method once on the host. A concrete function and a
+# small tuple let a device kernel specialize on just that query.
+struct _MeshSign{F,A}
+    query::F
+    args::A
+end
+@inline _point_query(m, p, d, signed::Bool) =
+    signed ? mesh_query_point(m,p,d) : mesh_query_point_no_sign(m,p,d)
+@inline _point_query(m, p, d, rule::_MeshSign) = rule.query(m,p,d,rule.args...)
+
+_mesh_sign(::Type, signed::Bool) = signed
+function _mesh_sign(T, signed::Symbol; options...)
+    signed === :winding && return _winding_rule(T; options...)
+    signed === :parity && return _parity_rule(T; options...)
+    signed === :normal && return _normal_rule(T; options...)
+    throw(ArgumentError("signed must be true, false, :winding, :parity or :normal"))
+end
+function _winding_rule(T; accuracy::Real=2, threshold::Real=0.5)
+    a, t = T(accuracy), T(threshold)
+    a > 0 && isfinite(t) || throw(ArgumentError("expected positive accuracy and finite threshold"))
+    return _MeshSign(mesh_query_point_sign_winding_number, (a, t))
+end
+function _parity_rule(T; n_sample::Integer=1, perturbation_scale::Real=0.1)
+    s = T(perturbation_scale)
+    n_sample > 0 || throw(ArgumentError("n_sample must be positive"))
+    isfinite(s) && s >= 0 || throw(ArgumentError("expected finite nonnegative perturbation_scale"))
+    return _MeshSign(mesh_query_point_sign_parity, (Int(n_sample), s))
+end
+function _normal_rule(T; epsilon::Real=0.001)
+    e = T(epsilon)
+    isfinite(e) && e >= 0 || throw(ArgumentError("expected finite nonnegative epsilon"))
+    return _MeshSign(mesh_query_point_sign_normal, (e,))
+end
+
 """
     mesh_query_point_sign_parity(mesh, p, max_dist=Inf, n_sample=1, perturbation_scale=0.1)
 
@@ -34,40 +68,18 @@ number of triangles. Prefer a positive, odd sample count to avoid ties.
 end
 
 """
-    mesh_winding_number(mesh, p)
-
-Generalized winding number from the signed solid angles of all triangles.
-An outward-oriented closed surface gives one inside and zero outside.
-Surface points are singular. The computation is linear in the face count.
-"""
-@inline function mesh_winding_number(m::Mesh{T}, p::Vec3{T}) where {T}
-    total, compensation = zero(T), zero(T)
-    for face in _winding_faces(m.bvh)
-        a, b, c = @inbounds _vertices(m.points, m.indices, face)
-        _collapsed(a, b, c) && continue
-        x, y, z = normalize(a-p), normalize(b-p), normalize(c-p)
-        numerator = dot(x, cross(y, z))
-        denominator = one(T) + dot(x, y) + dot(y, z) + dot(z, x)
-        # Accumulate signed half angles with compensation to reduce cancellation.
-        half_angle = atan(numerator, denominator) - compensation
-        updated = total + half_angle
-        compensation = (updated-total) - half_angle
-        total = updated
-    end
-    return total / T(2pi)
-end
-
-"""
     mesh_query_point_sign_winding_number(mesh, p, max_dist=Inf, accuracy=2, threshold=0.5)
 
-Classify by the exact solid-angle sum over all faces. The accuracy parameter
-is accepted for compatibility and has no effect on the direct calculation.
+Classify by whether the oriented winding number exceeds `threshold`.
+For a mesh with `support_winding_number=true`, refine the approximation
+when the estimated truncation error could change the sign. See
+`mesh_winding_number` for the accuracy parameter.
 """
 @inline function mesh_query_point_sign_winding_number(m::Mesh{T}, p::Vec3{T}, max_dist::Real=T(Inf),
     accuracy::Real=2, threshold::Real=T(0.5)) where {T}
     q = mesh_query_point_no_sign(m, p, max_dist)
     q.result || return q
-    return _classify(q, mesh_winding_number(m, p) > T(threshold))
+    return _classify(q, _winding_inside(m, p, T(accuracy), T(threshold)))
 end
 
 @inline function _corner_angle(a, b, c)

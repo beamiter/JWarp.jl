@@ -1,5 +1,5 @@
 """Return a one-based storage position, or zero for an absent block."""
-@inline function bsr_block_index(a::BSRMatrix, row::Integer, col::Integer)
+@inline function bsr_block_index(a::_BlockRows, row::Integer, col::Integer)
     (1 <= row <= a.nrow && 1 <= col <= a.ncol) || return 0
     @inbounds begin
         lo, hi = Int(a.offsets[row]), Int(a.offsets[row+1])-1
@@ -19,8 +19,9 @@
 end
 
 """Map a one-based stored block index to its block row. Invalid positions return zero."""
-@inline function bsr_row_index(a::BSRMatrix, index::Integer)
-    1 <= index <= bsr_nnz(a) || return 0
+@inline function bsr_row_index(a::_BlockRows, index::Integer)
+    1 <= index <= bsr_capacity(a) || return 0
+    a isa BSRBuffer && index >= (@inbounds a.offsets[end]) && return 0
     lo, hi = 1, a.nrow
     @inbounds while lo < hi
         mid = lo + ((hi-lo) >> 1)
@@ -33,13 +34,14 @@ end
     return lo
 end
 
-Base.@propagate_inbounds function Base.getindex(a::BSRMatrix{B}, row::Integer, col::Integer) where {B}
+Base.@propagate_inbounds function Base.getindex(a::_BlockRows{B}, row::Integer, col::Integer) where {B}
     @boundscheck (1 <= row <= a.nrow && 1 <= col <= a.ncol) || throw(BoundsError(a, (row, col)))
     i = bsr_block_index(a, row, col)
     return i == 0 ? zero(B) : (@inbounds a.values[i])
 end
 
 Base.copy(a::BSRMatrix) = BSRMatrix(a.nrow, a.ncol, copy(a.offsets), copy(a.columns), copy(a.values))
+Base.copy(a::BSRBuffer) = BSRBuffer(a.nrow, a.ncol, copy(a.offsets), copy(a.columns), copy(a.values))
 
 # A sorted merge for the sum. A first pass counts the needed columns. The
 # second writes exactly that many entries after an exclusive prefix sum.
@@ -156,20 +158,25 @@ function _sum_block_type(a, b)
     return eltype(a)
 end
 
-function _product_block_type(a::BSRMatrix{A}, b::BSRMatrix{B}) where {A,B}
+function _product_block_type(a::_BlockRows{A}, b::_BlockRows{B}) where {A,B}
     a.ncol == b.nrow && _block_shape(A)[2] == _block_shape(B)[1] ||
         throw(DimensionMismatch("incompatible sparse product dimensions"))
     _scalar_type(A) == _scalar_type(B) || throw(ArgumentError("sparse matrix precisions differ"))
     return typeof(zero(A)*zero(B))
 end
 
-@kernel function _bsr_axpy!(values, out, a, b, alpha, beta)
+@kernel function _bsr_axpy!(values, out, a, b, alpha, beta, status)
     k = @index(Global, Linear)
-    @inbounds begin
-        i, j = bsr_row_index(out, k), out.columns[k]
-        x = iszero(alpha) ? zero(eltype(values)) : alpha*a[i, j]
-        y = iszero(beta) ? zero(eltype(values)) : beta*b[i, j]
-        values[k] = x+y
+    @inbounds if _pattern_ready(status)
+        i = bsr_row_index(out, k)
+        if i != 0
+            j = out.columns[k]
+            x = iszero(alpha) ? zero(eltype(values)) : alpha*a[i, j]
+            y = iszero(beta) ? zero(eltype(values)) : beta*b[i, j]
+            values[k] = x+y
+        else
+            values[k] = zero(eltype(values))
+        end
     end
 end
 
@@ -179,36 +186,51 @@ end
 Return a new matrix for alpha*a + beta*b with the union of both sparsity
 patterns. On devices the host reads back a single output block count.
 """
-function bsr_axpy(a::BSRMatrix, b::BSRMatrix; stream=nothing, kwargs...)
+function bsr_axpy(a::_BlockRows, b::_BlockRows; stream=nothing, kwargs...)
     return _with_stream(get_backend(a), stream) do
         out = _bsr_pattern(a, b, _sum_block_type(a, b), false)
         bsr_axpy!(out, a, b; kwargs...)
     end
 end
 
-"""Write alpha*a + beta*b only at the blocks present in out. The tape keeps this mask fixed."""
-function bsr_axpy!(out::BSRMatrix, a::BSRMatrix, b::BSRMatrix;
-    alpha::Real=1, beta::Real=1, sync=false, stream=nothing, tape::Union{Nothing,Tape}=_current_tape())
+"""
+    bsr_axpy!(out, a, b; alpha=1, beta=1)
+    bsr_axpy!(out::BSRBuffer, workspace, a, b; alpha=1, beta=1, check=true)
+
+Write alpha*a + beta*b at the blocks present in out. With a
+[`BSRPatternWorkspace`](@ref), replace the output pattern with the union
+of the input patterns first. Use `check=false` for CUDA graph capture.
+Tape replay uses the patterns in effect during recording.
+"""
+bsr_axpy!(out::_BlockRows, a::_BlockRows, b::_BlockRows; kwargs...) =
+    _sparse_sum!(out, nothing, a, b; kwargs...)
+
+function _sparse_sum!(out, w, a, b; alpha::Real=1, beta::Real=1, check::Bool=true,
+    sync=false, stream=nothing, tape::Union{Nothing,Tape}=_current_tape())
     B = _sum_block_type(a, b)
     return _with_stream(get_backend(out), stream) do
         _check_pattern_output(out, a, b, B)
         T = _scalar_type(B)
+        x, y = T(alpha), T(beta)
         args = _sparse_args(out, a, b)
         tape === nothing || _validate_tape_args(tape, args)
-        launch!(_bsr_axpy!, out.values, out, a, b, T(alpha), T(beta); sync, tape=nothing)
+        status = _pattern_update!(out, w, a, b, Val(false), check, tape)
+        launch!(_bsr_axpy!, out.values, out, a, b, x, y, status; sync, tape=nothing)
         if tape !== nothing
-            _commit!(tape, _RecordedSparseSum(out, a, b, T(alpha), T(beta)), args)
+            c, left, right = _save_patterns(out, a, b)
+            _commit!(tape, _RecordedSparseSum(c, left, right, x, y), args)
         end
         return out
     end
 end
 
-@kernel function _bsr_mm!(values, out, a, b, alpha, beta)
+@kernel function _bsr_mm!(values, out, a, b, alpha, beta, status)
     k = @index(Global, Linear)
-    @inbounds begin
-        i, j = bsr_row_index(out, k), out.columns[k]
+    @inbounds if _pattern_ready(status)
+        i = bsr_row_index(out, k)
         value = zero(eltype(values))
-        if !iszero(alpha)
+        if i != 0 && !iszero(alpha)
+            j = out.columns[k]
             for p in a.offsets[i]:(a.offsets[i+1]-1)
                 q = bsr_block_index(b, a.columns[p], j)
                 if q != 0
@@ -217,12 +239,12 @@ end
             end
             value *= alpha
         end
-        values[k] = iszero(beta) ? value : value + beta*values[k]
+        values[k] = i == 0 || iszero(beta) ? value : value + beta*values[k]
     end
 end
 
 """Return a new sparse matrix for alpha*a*b, retaining structural zeros."""
-function bsr_mm(a::BSRMatrix, b::BSRMatrix; alpha::Real=1, sync=false, stream=nothing,
+function bsr_mm(a::_BlockRows, b::_BlockRows; alpha::Real=1, sync=false, stream=nothing,
     tape::Union{Nothing,Tape}=_current_tape())
     return _with_stream(get_backend(a), stream) do
         out = _bsr_pattern(a, b, _product_block_type(a, b), true)
@@ -232,26 +254,37 @@ end
 
 """
     bsr_mm!(out, a, b; alpha=1, beta=0)
+    bsr_mm!(out::BSRBuffer, workspace, a, b; alpha=1, check=true)
 
 Evaluate alpha*a*b + beta*out only at the stored blocks of out. Obtain the
 full product pattern with `bsr_mm` before reusing it for changing values.
 Tape derivatives cover both input value arrays and the initial output.
+With a [`BSRPatternWorkspace`](@ref) compute the full product pattern
+in the existing storage on every call. This form requires `beta=0`.
+For CUDA graph capture use `check=false` and inspect the workspace status.
 """
-function bsr_mm!(out::BSRMatrix, a::BSRMatrix, b::BSRMatrix;
-    alpha::Real=1, beta::Real=0, sync=false, stream=nothing, tape::Union{Nothing,Tape}=_current_tape())
+bsr_mm!(out::_BlockRows, a::_BlockRows, b::_BlockRows; kwargs...) =
+    _sparse_product!(out, nothing, a, b; kwargs...)
+
+function _sparse_product!(out, w, a, b; alpha::Real=1, beta::Real=0, check::Bool=true,
+    sync=false, stream=nothing, tape::Union{Nothing,Tape}=_current_tape())
+    w === nothing || iszero(beta) || throw(ArgumentError("a changing product pattern requires beta=0"))
     B = _product_block_type(a, b)
     return _with_stream(get_backend(out), stream) do
         _check_pattern_output(out, a, b, B)
         T = _scalar_type(B)
-        if tape === nothing
-            launch!(_bsr_mm!, out.values, out, a, b, T(alpha), T(beta); sync, tape=nothing)
-        else
-            _record_sparse_product!(tape, out, a, b, T(alpha), T(beta), sync)
+        x, y = T(alpha), T(beta)
+        args = _sparse_args(out, a, b)
+        tape === nothing || _validate_tape_args(tape, args)
+        status = _pattern_update!(out, w, a, b, Val(true), check, tape)
+        launch!(_bsr_mm!, out.values, out, a, b, x, y, status; sync, tape=nothing)
+        if tape !== nothing
+            _record_sparse_product!(tape, out, a, b, x, y, args)
         end
         return out
     end
 end
 
-Base.:+(a::BSRMatrix, b::BSRMatrix) = bsr_axpy(a, b)
-Base.:-(a::BSRMatrix, b::BSRMatrix) = bsr_axpy(a, b; beta=-1)
-Base.:*(a::BSRMatrix, b::BSRMatrix) = bsr_mm(a, b)
+Base.:+(a::_BlockRows, b::_BlockRows) = bsr_axpy(a, b)
+Base.:-(a::_BlockRows, b::_BlockRows) = bsr_axpy(a, b; beta=-1)
+Base.:*(a::_BlockRows, b::_BlockRows) = bsr_mm(a, b)

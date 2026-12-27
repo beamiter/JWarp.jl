@@ -7,7 +7,9 @@ struct _RecordedVolume{D,G,V,P,S} <: _TapeEntry
     world::Bool
     saved::S
 end
-_saved_bytes(e::_RecordedVolume) = sizeof(e.saved)
+_volume_replay(v::Volume) = v
+_volume_replay_bytes(::Volume) = 0
+_saved_bytes(e::_RecordedVolume) = sizeof(e.saved) + _volume_replay_bytes(e.volume)
 
 @kernel function _sample_volume!(out, gradients, volume, points, mode, world, saved)
     i = @index(Global, Linear)
@@ -67,7 +69,7 @@ function batch_volume_sample!(out::AbstractVector{E}, v::Volume{T,E}, points::Ab
         end
         launch!(_sample_volume!, out, gradients, v, points, mode, world, saved; sync, tape=nothing)
         if tape !== nothing
-            entry = _RecordedVolume(out, gradients, v, points, mode, world, saved)
+            entry = _RecordedVolume(out, gradients, _volume_replay(v), points, mode, world, saved)
             _commit!(tape, entry, args)
         end
         return out

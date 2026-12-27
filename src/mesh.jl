@@ -1,25 +1,46 @@
 """
-    Mesh(points, indices; velocities=nothing, index_base=1, builder=:auto, groups=nothing)
+    Mesh(points, indices; velocities=nothing, index_base=1, builder=:auto,
+         groups=nothing, support_winding_number=false)
 
 A triangle mesh sharing its vector of points and optional velocities. Indices
 can be flat (three consecutive indices per face), a 3×N matrix or a vector
 of triples. They are checked and copied to one-based Int32 storage on the
-points' backend. Use `index_base=0` for zero-based input. Face IDs in all
+points' backend. Keep the copied topology intact and the shared vectors at
+their original length. Use `index_base=0` for zero-based input. Face IDs in all
 query results are one-based. Call `refit!(mesh)` after moving vertices or
 `rebuild!(mesh)` to also reorder the hierarchy. Supply one integer group
 label per face to restrict queries to independent scenes. See `BVH` for builders.
+Set `support_winding_number=true` to maintain a hierarchy of area moments
+for accelerated winding queries. Both refit and rebuild update these moments.
 """
-struct Mesh{T<:AbstractFloat,P<:AbstractVector{Vec3{T}},I<:AbstractVector{Int32},V,B<:BVH{T}}
+struct Mesh{T<:AbstractFloat,P<:AbstractVector{Vec3{T}},I<:AbstractVector{Int32},V,B<:BVH{T},W}
     points::P
     indices::I
     velocities::V
     bvh::B
+    winding::W
+    npoints::Int
 end
 
+Mesh(points, indices, velocities, bvh::BVH) = Mesh(points, indices, velocities, bvh, nothing)
+Mesh(points, indices, velocities, bvh::BVH, winding) =
+    Mesh(points, indices, velocities, bvh, winding, Int(length(points)))
 Adapt.@adapt_structure Mesh
-_buffers(m::Mesh) = (_buffers(m.points)..., m.indices, _buffers(m.velocities)..., _buffers(m.bvh)...)
 get_backend(m::Mesh) = get_backend(m.points)
 Base.length(m::Mesh) = length(m.bvh)
+
+# Retaining the length checked during index conversion lets refits and
+# captured launches validate shared vectors without a device reduction.
+_check_spatial_points(n, a) = _check_lengths(n, a)
+_check_spatial_points(n, a::Vec3SoA) = _check_lengths(n, a.x, a.y, a.z)
+function _buffers(m::Mesh)
+    _check_spatial_points(m.npoints, m.points)
+    m.velocities === nothing || _check_spatial_points(m.npoints, m.velocities)
+    _check_lengths(3length(m), m.indices)
+    m.winding === nothing || _check_lengths(max(length(m)-1, 0), m.winding)
+    return (_buffers(m.points)..., m.indices, _buffers(m.velocities)...,
+        _buffers(m.bvh)..., _buffers(m.winding)...)
+end
 
 function _index_count(indices::AbstractVector{<:Integer})
     length(indices) % 3 == 0 || throw(DimensionMismatch("expected three indices per face"))
@@ -82,31 +103,37 @@ end
 
 function Mesh(points::AbstractVector{Vec3{T}}, indices;
     velocities::Union{Nothing,AbstractVector{Vec3{T}}}=nothing, index_base::Integer=1,
-    builder=:auto, groups=nothing) where {T}
+    builder=:auto, groups=nothing, support_winding_number::Bool=false) where {T}
     Base.require_one_based_indexing(points, indices)
     _check_backend(get_backend(points), points, velocities)
-    velocities === nothing || _check_lengths(length(points), velocities)
+    _check_spatial_points(length(points), points)
+    velocities === nothing || _check_spatial_points(length(points), velocities)
     index_base in (0, 1) || throw(ArgumentError("index_base must be 0 or 1"))
     length(points) <= typemax(Int32) || throw(ArgumentError("too many vertices for Int32 indices"))
     ids = _mesh_ids(points, indices, Int(index_base))
     _finite_points(points) || throw(ArgumentError("vertices must be finite"))
     bounds = _bounds(points, ids, length(ids)÷3)
-    return Mesh(points, ids, velocities, BVH(bounds; builder, groups))
+    tree = BVH(bounds; builder, groups)
+    moments = support_winding_number ? similar(ids, _WindingMoment{T}, max(length(tree)-1, 0)) : nothing
+    return _update_winding!(Mesh(points, ids, velocities, tree, moments))
 end
 
 """Recompute the mesh hierarchy on its backend after updating vertex positions."""
-function refit!(mesh::Mesh; kwargs...)
-    _refit!(mesh.bvh, mesh.points, mesh.indices; kwargs...)
-    return mesh
+function refit!(mesh::Mesh; workgroupsize=256, stream=nothing, sync=false)
+    _check_backend(get_backend(mesh), mesh)
+    _refit!(mesh.bvh, mesh.points, mesh.indices; workgroupsize, stream,
+        sync=sync && !_has_moments(mesh))
+    return _update_winding!(mesh; workgroupsize, stream, sync)
 end
 
 """Rebuild the mesh hierarchy after large deformations without changing face IDs."""
-function rebuild!(mesh::Mesh; stream=nothing, kwargs...)
+function rebuild!(mesh::Mesh; stream=nothing, sync=false, kwargs...)
     backend = get_backend(mesh)
     _check_backend(backend, mesh)
     _with_stream(backend, stream) do
         boxes = _bounds(mesh.points, mesh.indices, length(mesh))
-        rebuild!(mesh.bvh, boxes; kwargs...)
+        rebuild!(mesh.bvh, boxes; sync=sync && !_has_moments(mesh), kwargs...)
+        _update_winding!(mesh; sync)
     end
     return mesh
 end
@@ -275,20 +302,28 @@ end
     @inbounds begin
         p = points[i]
         target = _query_mesh(mesh, groups, i)
-        hits[i] =
-            signed ? mesh_query_point(target, p, max_dist) : mesh_query_point_no_sign(target, p, max_dist)
+        hits[i] = _point_query(target, p, max_dist, signed)
     end
 end
 
-"""Write one `MeshQueryPoint` per point. Set `signed=false` for open meshes. A missing group gives a miss."""
+"""
+    batch_mesh_points!(out, mesh, points; max_dist=Inf, signed=true, groups=nothing, ...)
+
+Write one `MeshQueryPoint` per point. Set `signed=false` for unsigned
+queries. A missing group gives a miss. For another classification method
+use `signed=:winding` with optional `accuracy` and `threshold` keywords,
+`signed=:parity` with `n_sample` and `perturbation_scale`, or
+`signed=:normal` with `epsilon`. Defaults match the corresponding scalar query.
+"""
 function batch_mesh_points!(out::AbstractVector{MeshQueryPoint{T}}, m::Mesh{T},
-    points::AbstractVector{Vec3{T}}; max_dist::Real=T(Inf), signed::Bool=true, groups=nothing,
-    workgroupsize=256, sync=false, stream=nothing) where {T}
+    points::AbstractVector{Vec3{T}}; max_dist::Real=T(Inf), signed::Union{Bool,Symbol}=true,
+    groups=nothing, workgroupsize=256, sync=false, stream=nothing, options...) where {T}
     _check_lengths(length(out), out, points)
     _check_writable(out)
     _check_query_groups(m, length(out), groups)
+    rule = _mesh_sign(T, signed; options...)
     return _with_stream(get_backend(out), stream) do
         _check_noalias(out, m, points, groups)
-        return launch!(_mesh_points!, out, m, points, T(max_dist), signed, groups; workgroupsize, sync)
+        return launch!(_mesh_points!, out, m, points, T(max_dist), rule, groups; workgroupsize, sync)
     end
 end

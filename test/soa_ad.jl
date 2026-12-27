@@ -46,8 +46,8 @@ function _test_soa_reductions(to, ::Type{T}) where {T}
     backward!(t, b; seed=to(values[1:2]))
     @test Array(gradient(t, a)) == repeat(values[1:2], 1, 2)
     @test Array(jvp(t, b, a=>d)) == fill(2d, 2)
-    # A recorded view is still rejected, including when nested in a SoA.
-    invalid = Vec3SoA(view(x.x, 1:2:3), to(zeros(T, 2)), to(zeros(T, 2)))
+    # Mutable gather indices are rejected even when nested in a SoA.
+    invalid = Vec3SoA(view(x.x, [1, 3]), to(zeros(T, 2)), to(zeros(T, 2)))
     @test_throws ArgumentError array_sum!(z, invalid; tape=t)
 end
 

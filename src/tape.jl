@@ -18,6 +18,7 @@ end
 A recording of deterministic, independent per-index kernel launches. Use
 `record!(tape) do ... end` or `launch!(...; tape)`. Dense floating point
 arrays and arrays of floating point JWarp vectors are differentiable.
+Views created with `tape_view` share their parent's derivative buffer.
 Integer arrays and scalar arguments are constants. Differentiating a user
 kernel requires `import Enzyme`. A checkpoint interval of k saves each array once per k
 launches and recomputes intermediate states during replay. The default saves
@@ -317,7 +318,7 @@ function _prepare_replay(t::Tape, seeds)
     seeded = IdDict{Any,Nothing}()
     for (array, seed) in seeds
         g = _derivative_buffer(buffers, array)
-        for a in _buffers(array)
+        for a in _tape_leaves(array)
             haskey(seeded, a) && throw(ArgumentError("duplicate seed for an array"))
             seeded[a] = nothing
         end

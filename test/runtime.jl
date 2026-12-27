@@ -14,6 +14,13 @@ end
 end
 
 function test_runtime(to)
+    @testset "Repeated destinations" begin
+        # A range can also denote a many-to-one gather.
+        storage = to(zeros(Float32, 2))
+        repeated = SubArray(storage, (Base.StepRangeLen(1, 0, 2),))
+        @test_throws ArgumentError BSRBuffer(1, 2, repeated)
+        @test bsr_capacity(BSRBuffer(1, 2, tape_view(storage, 2:-1:1))) == 2
+    end
     @testset "Launch dimensions and atomics" begin
         out = to(zeros(Int32, 23, 7))
         @test launch!(grid_indices!, out; ndrange=size(out), workgroupsize=(5, 3), sync=true) === out

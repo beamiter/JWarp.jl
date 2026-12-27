@@ -1,4 +1,4 @@
-# P1 topology is fixed during replay. Snapshot the positions and coefficients,
+# Topology is fixed during replay. Snapshot the positions and coefficients,
 # since both may be overwritten by later launches on the same tape.
 _snapshot_space(s::P1Space) =
     P1Space(copy(s.points), s.cells, s.starts, s.incident, s.offsets, s.columns)
@@ -45,26 +45,27 @@ struct _RecordedAssembly{A,S,D,M} <: _TapeEntry
     lumped::Bool
 end
 _saved_bytes(e::_RecordedAssembly) =
-    _payload_bytes(e.space.points) +
+    _payload_bytes(_fem_geometry(e.space).points) +
     _coefficient_bytes(e.diffusion) + (e.diffusion === e.mass ? 0 : _coefficient_bytes(e.mass))
 
-function _record_assembly!(tape, a, s::P1Space{N}, diff, mass, lumped, sync) where {N}
+function _record_assembly!(tape, a, s::_SimplexSpace{N}, diff, mass, lumped, sync) where {N}
     backend = get_backend(a)
     _check_backend(backend, a, s, diff, mass)
-    args = (a.values, s.points, diff, mass)
+    points = _fem_geometry(s).points
+    args = (a.values, points, diff, mass)
     active =
-        diff isa Mat33 ? (a.values, s.points, mass) :
-        diff === mass ? (a.values, s.points, diff) : args
+        diff isa Mat33 ? (a.values, points, mass) :
+        diff === mass ? (a.values, points, diff) : args
     _validate_tape_args(tape, active)
     saved = copy(diff)
     entry = _RecordedAssembly(args, _snapshot_space(s), saved, diff === mass ? saved : copy(mass), lumped)
-    launch!(_assemble_p1!, a.values, a, s, diff, mass, lumped, nothing, Val(N);
+    launch!(_assemble_fem!, a.values, a, s, diff, mass, lumped, nothing, Val(N);
         ndrange=a.nrow, sync, tape=nothing)
     _commit!(tape, entry, active)
 end
 
 function _assembly_matrix(s, values)
-    n = length(s.points)
+    n = fem_dof_count(s)
     return BSRMatrix(n, n, s.offsets, s.columns, values)
 end
 
@@ -73,8 +74,8 @@ function _forward_launch!(e::_RecordedAssembly, tangents)
     a = _assembly_matrix(e.space, tangents[values])
     direction = (tangents[points], _coefficient_derivative(tangents, diff),
         _coefficient_derivative(tangents, mass))
-    n = fieldcount(eltype(e.space.cells))
-    launch!(_assemble_p1!, a.values, a, e.space, e.diffusion, e.mass, e.lumped, direction, Val(n);
+    n = fieldcount(eltype(_fem_geometry(e.space).cells))
+    launch!(_assemble_fem!, a.values, a, e.space, e.diffusion, e.mass, e.lumped, direction, Val(n);
         ndrange=a.nrow, tape=nothing)
     return nothing
 end
@@ -94,23 +95,25 @@ end
     @inbounds begin
         T = eltype(da.values)
         ids = space.cells[cell]
-        measure, g = fem_cell_geometry(space, cell)
+        geometry = _fem_geometry(space)
+        vertices = geometry.cells[cell]
+        measure, g = fem_cell_geometry(geometry, cell)
         if !iszero(measure)
             # Contract the local matrix differential with its output adjoint.
             # Shape terms come from the measure and the inverse cell metric.
             drho = zero(T)
             metric = zero(Mat33{T})
-            for i in 1:N, j in 1:N
+            for i in 1:length(ids), j in 1:length(ids)
                 k = bsr_block_index(da, ids[i], ids[j])
                 w = da.values[k]*measure
-                drho += w*_mass_weight(T, N, i, j, lumped)/T(N)
-                metric += w*outer(g[i], g[j])
+                drho += w*_mass_weight(T, space, i, j, lumped)/T(N)
+                metric += w*_fem_stiffness(space, nothing, g, i, j)
             end
             mu, rho = _coeff(diff, cell), _coeff(mass, cell)
-            dmu, energy, stress = _diffusion_adjoint(mu, metric, space, ids)
+            dmu, energy, stress = _diffusion_adjoint(mu, metric, geometry, vertices)
             term = (energy+rho*drho)*one(Mat33{T}) + stress
             for i in 1:N
-                _scatter_add!(dpoints, ids[i], term*g[i])
+                _scatter_add!(dpoints, vertices[i], term*g[i])
             end
             if ddiff isa AbstractVector
                 ddiff[cell] += dmu
@@ -126,7 +129,7 @@ function _reverse_launch!(e::_RecordedAssembly, adjoints)
     values, points, diff, mass = e.args
     da = _assembly_matrix(e.space, adjoints[values])
     dx = _scatter_storage(eltype(values), adjoints[points])
-    n = fieldcount(eltype(e.space.cells))
+    n = fieldcount(eltype(_fem_geometry(e.space).cells))
     launch!(_assembly_reverse!, dx, _coefficient_derivative(adjoints, diff),
         _coefficient_derivative(adjoints, mass), da, e.space, e.diffusion, e.mass, e.lumped, Val(n);
         ndrange=length(e.space), tape=nothing)
@@ -149,47 +152,55 @@ end
 @inline _normal_projector(::P1Space{4,T}, ids) where {T} = zero(Mat33{T})
 @inline _normal_component(s, ids, value) = _normal_projector(s, ids)*value
 
-struct _RecordedFieldGradient{A,S,F} <: _TapeEntry
+struct _RecordedFieldGradient{A,S,F,C} <: _TapeEntry
     args::A
     space::S
     field::F
+    coords::C
 end
-_saved_bytes(e::_RecordedFieldGradient) = _payload_bytes(e.space.points) + sizeof(e.field)
+_saved_bytes(e::_RecordedFieldGradient) =
+    _payload_bytes(_fem_geometry(e.space).points) + sizeof(e.field)
 
-function _record_field_gradient!(tape, out, s, field, sync)
+function _record_field_gradient!(tape, out, s, field, coords, sync)
     backend = get_backend(out)
     _check_backend(backend, out, s, field)
-    args = (out, s.points, field)
+    args = (out, _fem_geometry(s).points, field)
     _validate_tape_args(tape, args)
-    entry = _RecordedFieldGradient(args, _snapshot_space(s), copy(field))
-    launch!(_p1_gradient!, out, s, field; sync, tape=nothing)
+    entry = _RecordedFieldGradient(args, _snapshot_space(s), copy(field), coords)
+    launch!(_fem_gradient!, out, s, field, coords; sync, tape=nothing)
     _commit!(tape, entry, args)
 end
 
-@kernel function _field_forward!(out, dx, df, s, field)
+@kernel function _field_forward!(out, dx, df, s, field, coords)
     cell = @index(Global, Linear)
     @inbounds begin
-        ids = s.cells[cell]
-        _, g = fem_cell_geometry(s, cell)
-        value = _field_gradient(field, ids, g)
-        h = _cell_displacement(dx, ids, g)
-        out[cell] = _field_gradient(df, ids, g) - transpose(h)*value +
-                    _normal_component(s, ids, h*value)
+        geometry = _fem_geometry(s)
+        ids, vertices = s.cells[cell], geometry.cells[cell]
+        _, g = fem_cell_geometry(geometry, cell)
+        basis = _fem_basis_gradients(s, g, coords)
+        value = _field_gradient(field, ids, basis)
+        h = _cell_displacement(dx, vertices, g)
+        out[cell] = _field_gradient(df, ids, basis) - transpose(h)*value +
+                    _normal_component(geometry, vertices, h*value)
     end
 end
 
-@kernel function _field_reverse!(out, dx, df, s, field)
+@kernel function _field_reverse!(out, dx, df, s, field, coords)
     cell = @index(Global, Linear)
     @inbounds begin
-        ids = s.cells[cell]
-        _, g = fem_cell_geometry(s, cell)
-        value = _field_gradient(field, ids, g)
+        geometry = _fem_geometry(s)
+        ids, vertices = s.cells[cell], geometry.cells[cell]
+        _, g = fem_cell_geometry(geometry, cell)
+        basis = _fem_basis_gradients(s, g, coords)
+        value = _field_gradient(field, ids, basis)
         seed = out[cell]
-        normal = _normal_component(s, ids, seed)
+        normal = _normal_component(geometry, vertices, seed)
         for i in 1:length(ids)
+            _scatter_add!(df, ids[i], dot(seed, basis[i]))
+        end
+        for i in 1:length(vertices)
             w = dot(seed, g[i])
-            _scatter_add!(df, ids[i], w)
-            _scatter_add!(dx, ids[i], dot(value, g[i])*normal - w*value)
+            _scatter_add!(dx, vertices[i], dot(value, g[i])*normal - w*value)
         end
         out[cell] = zero(value)
     end
@@ -197,15 +208,16 @@ end
 
 function _forward_launch!(e::_RecordedFieldGradient, tangents)
     out, points, field = e.args
-    launch!(_field_forward!, tangents[out], tangents[points], tangents[field], e.space, e.field;
-        tape=nothing)
+    launch!(_field_forward!, tangents[out], tangents[points], tangents[field], e.space,
+        e.field, e.coords; tape=nothing)
     return nothing
 end
 
 function _reverse_launch!(e::_RecordedFieldGradient, adjoints)
     out, points, field = e.args
     dx = _scatter_storage(eltype(field), adjoints[points])
-    launch!(_field_reverse!, adjoints[out], dx, adjoints[field], e.space, e.field; tape=nothing)
+    launch!(_field_reverse!, adjoints[out], dx, adjoints[field], e.space, e.field, e.coords;
+        tape=nothing)
     return nothing
 end
 

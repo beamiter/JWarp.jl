@@ -4,7 +4,7 @@
 A six-vector with angular velocity (or torque) in its first three entries and
 linear velocity (or force) in the last three entries.
 """
-struct SpatialVector{T<:AbstractFloat} <: AbstractVec{6,T}
+struct SpatialVector{T<:_VecScalar} <: AbstractVec{6,T}
     wx::T
     wy::T
     wz::T
@@ -19,7 +19,7 @@ const SpatialMatrix{T} = StaticArrays.SMatrix{6,6,T,36}
 const SpatialMatrixf, SpatialMatrixd = SpatialMatrix{Float32}, SpatialMatrix{Float64}
 @inline SpatialVector(w::Vec3{T}, v::Vec3{T}) where {T} =
     SpatialVector{T}(w.x, w.y, w.z, v.x, v.y, v.z)
-@inline SpatialVector{T}(w::Vec3, v::Vec3) where {T<:AbstractFloat} =
+@inline SpatialVector{T}(w::Vec3, v::Vec3) where {T<:_VecScalar} =
     SpatialVector{T}(w.x, w.y, w.z, v.x, v.y, v.z)
 """Extract the angular velocity or torque of a spatial vector."""
 @inline spatial_top(s::SpatialVector{T}) where {T} = Vec3{T}(s.wx, s.wy, s.wz)

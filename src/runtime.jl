@@ -61,6 +61,23 @@ function _check_device(a::AbstractArray)
     return nothing
 end
 
+# Resizing a vector can invalidate an otherwise unchanged range view.
+# Check its index range on the host before an inbounds kernel accesses it.
+function _check_device(a::SubArray{T,N,P}) where {T,N,P<:DenseVector}
+    p = parent(a)
+    _check_device(p)
+    indices = parentindices(a)
+    if length(indices) == 1
+        i = first(indices)
+        if i isa Base.Slice
+            i.indices == axes(p, 1) || throw(BoundsError(p, indices))
+        elseif i isa Union{Integer,AbstractRange{<:Integer}}
+            checkbounds(p, i)
+        end
+    end
+    return nothing
+end
+
 # Walk heterogeneous tuples without boxing array handles or allocating
 # closures for each argument of a short, frequently repeated launch.
 @inline _check_storages(backend, ::Tuple{}) = nothing
@@ -129,9 +146,12 @@ function _check_writable(a::AbstractArray)
     p === a || _check_writable(p)
     return nothing
 end
+_writable_index(i) = i isa Integer
+_writable_index(r::AbstractRange) =
+    length(r) <= 1 || (step(r) isa Integer && !iszero(step(r)))
 function _check_writable(a::SubArray)
-    all(i -> i isa Integer || i isa AbstractRange, parentindices(a)) ||
-        throw(ArgumentError("parallel writes require a view with range indices"))
+    all(_writable_index, parentindices(a)) ||
+        throw(ArgumentError("parallel writes require a view with distinct range indices"))
     _check_writable(parent(a))
 end
 

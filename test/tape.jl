@@ -12,7 +12,7 @@
     @test length(t) == 2
     @test_throws ArgumentError gradient(t, a)
     @test_throws ArgumentError launch!(square_kernel!, a, a; tape=t)
-    @test_throws ArgumentError launch!(square_kernel!, b, view(a, :); tape=t)
+    @test_throws ArgumentError launch!(square_kernel!, b, view(a, [1, 2, 3]); tape=t)
     @test_throws ArgumentError array_sum!(zeros(Float32, 1), 1.0f0:3.0f0; tape=t)
     @test_throws ArgumentError array_scan!(b, Vec3f(1, 2, 3); tape=t)
     @test_throws ArgumentError record!(() -> record!(identity, t), t)
@@ -26,6 +26,30 @@
     @test reset!(t) === t
     @test length(t) == tape_bytes(t) == 0
     @test_throws ArgumentError gradient(t, b)
+end
+
+@testset "Stale and malformed tape views" begin
+    x = Float32.(1:10)
+    full, odd = view(x, :), tape_view(x, 1:2:9)
+    y = zeros(Float32, 1)
+    t = Tape()
+    array_sum!(y, odd; tape=t)
+    backward!(t, y)
+    nested = view(odd, 5:-1:2)
+    @test parent(gradient(t, nested)) === gradient(t, x)
+    @test gradient(t, nested) == ones(4)
+    resize!(x, 6)
+    @test_throws DimensionMismatch backward!(t, y)
+    @test_throws BoundsError array_sum!(y, odd; tape=t)
+    @test_throws BoundsError array_sum!(y, full; tape=Tape())
+    @test_throws BoundsError gradient(t, odd)
+    v = view(x, 1:3)
+    bad = typeof(v)(x, (1:3,), 2, 1)
+    @test_throws ArgumentError array_sum!(y, bad; tape=Tape())
+    @test_throws ArgumentError array_sum!(y, view(transpose(x), 1, :); tape=Tape())
+    resize!(x, 12)
+    @test_throws DimensionMismatch gradient(t, tape_view(x, 11:12))
+    @test length(t) == 1 && only(y) == 25
 end
 
 @testset "Replay synchronization" begin

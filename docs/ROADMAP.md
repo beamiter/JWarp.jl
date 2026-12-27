@@ -16,6 +16,12 @@ covers its documented inputs. It does not imply full module or ABI compatibility
 | Textures | Software sampling in one to three dimensions, integer normalization, addressing modes, mip levels and derivatives | [Sampling tests](../test/texture.jl), [camera calibration](../examples/fit_camera.jl) |
 | Numerics | Scalar CSR and BSR operations, iterative solves, reductions, scans, pair sorting, local-memory matrix products, anisotropic P1 cell and boundary assembly | [Krylov tests](../test/krylov.jl), [array utilities](../test/arrays.jl), [Poisson refinement](../examples/fem_poisson.jl) |
 | Differentiation | Mutable trajectories with checkpointing, reverse products and forward directions, explicit rules for repeated indexing, spatial and numerical operations, SGD and Adam | [Enzyme tests](../test/enzyme.jl), [implicit solve](../test/implicit.jl), [source fitting](../examples/fit_source.jl) |
+| Local derivatives | Gradients and Hessians in kernels, nonlinear root finding and implicit projection | [Jets](JETS.md), [Newton solves](NEWTON.md) |
+| Moving geometry | Per-group Morton ordering, hierarchical winding numbers and reusable spatial indices | [Winding tests](../test/mesh_winding.jl), [spatial rebuilds](../test/spatial_workspace.jl) |
+| Sparse volumes and surfaces | Hierarchical voxel and tile rebuilds, integer transfers, Surface Nets and dense or sparse Marching Cubes | [Volumes](VOLUME_WORKSPACES.md), [isosurfaces](ISOSURFACE.md), [adaptive sampling](SPARSE_ISOSURFACE.md) |
+| Repeated linear solves | Multi-column Krylov methods, matrix-free rows, adaptive sparse inverse factors, changing sparse structure and block conversion | [Solver guide](SPARSE.md), [spring network](../examples/spring_network.jl) |
+| Elements and small systems | P2 simplices, local and batched factorizations, triangular and factored solves | [Quadratic convergence](FEM_QUADRATIC.md), [tile solves](TILE_FACTORS.md) |
+| Views | Parent gradients across strided operations and partial copies | [View rules](TAPE_VIEWS.md), [Warp copy comparison](../test/warp/array_copy.jl) |
 
 ## Priorities for the next iterations
 
@@ -25,13 +31,13 @@ covers its documented inputs. It does not imply full module or ABI compatibility
    runner. Include tests on two devices and smoke tests for AMDGPU and Metal.
    Track compilation, CUDA pool peaks, small launches and synchronized
    throughput across releases using the [benchmarks](../benchmarks/).
-2. **Scale changing topologies.** Improve spatial ordering within large
-   groups and accelerate winding queries. Benchmark dynamic rebuild,
-   traversal, grouping and sparse fill-in separately. Reduce temporary
-   storage for symbolic operations and reuse allocations for graph capture.
-3. **Differentiation coverage.** Extend gradients to aliased views with
-   well-defined lifetimes, cross-worker dependencies, changing sparsity
-   patterns and nonlinear solves. Add more gradient comparisons at multiple
+2. **Scale changing topologies.** Measure large, uneven groups and
+   frequently changing sparse patterns. Track query accuracy, node visits,
+   temporary storage and rebuild time independently. Extend graph-safe
+   sparse products to accumulate into changing output patterns.
+3. **Differentiation coverage.** Extend gradients to multiple slices of
+   one parent in a single launch, custom matrix-free operators and
+   cross-worker dependencies. Add more gradient comparisons at multiple
    precisions and document conventions at nonsmooth features. Evaluate
    checkpoint policies for workloads with changing buffer sizes.
 4. **Kernel and data interoperability.** Extend tile operations and tensor-core
@@ -39,8 +45,8 @@ covers its documented inputs. It does not imply full module or ABI compatibility
    array exchange, and file interchange for native Warp geometry and volume
    assets. Develop examples for interoperating with external kernels.
 5. **Spatial computing and FEM.** Extend spatial operators to
-   moving joint frames and add broader collision queries, higher-order finite
-   elements, mixed spaces and variational forms. Require convergence
+   moving joint frames and add broader collision queries, curved finite
+   elements, mixed P1/P2 spaces and variational forms. Require convergence
    tests under mesh refinement and independent reference solutions.
 
 ## Acceptance criteria

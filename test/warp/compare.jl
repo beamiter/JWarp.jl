@@ -4,6 +4,20 @@ using Test, JWarp
 import Random
 include("textures.jl")
 include("kinematics.jl")
+include("winding.jl")
+include("sparse_batches.jl")
+include("linear_operator.jl")
+include("sparse_buffers.jl")
+include("sparse_reblock.jl")
+include("fsai.jl")
+include("isosurface.jl")
+include("volume_transfer.jl")
+include("volume_workspace.jl")
+include("array_copy.jl")
+include("jets.jl")
+include("newton.jl")
+include("tile_factors.jl")
+include("fem_quadratic.jl")
 
 @kernel function pose_table!(out, a, b, angles)
     i = @index(Global, Linear)
@@ -362,13 +376,21 @@ function run_cases(to::F, inputs::I; ad=false) where {F,I<:Tuple}
     grid = HashGrid(x, 0.25f0; dims=(8, 8, 8))
     launch!(query_table!, geometry, mesh, grid, x; ndrange=n)
     groups = group_results(to, x, inputs[5], inputs[6])
+    winding = winding_results(to, v)
     data = Float32[(8i+4j-16k+2i*j-j*k)/32 for i in 0:7, j in 0:7, k in 0:7]
     field = Volume(to(data); origin=Vec3f(1, -0.75, 2), voxel_size=Vec3f(0.5, 0.75, 1.25),
         background=-2.0f0)
     volume = to(zeros(Float32, 15, n))
     launch!(field_table!, volume, field, v; ndrange=n)
     sparse_fields = sparse_volume_results(to, a)
+    nets = isosurface_results(to)
+    transfers = volume_transfer_results(to)
+    rebuilds = volume_workspace_results(to)
+    copies = copy_view_results(to, n)
     motion = articulation_results(to, x, v, a, angles)
+    jet_stats = jet_results(to, x, v, angles)
+    newton_stats = newton_results(to, x, v, angles)
+    tiles = tile_factor_results(to)
     projections = projection_results(mesh, x, v)
     array_ops, reductions = array_results(to, angles)
     indexed = index_results(to, angles)
@@ -377,6 +399,10 @@ function run_cases(to::F, inputs::I; ad=false) where {F,I<:Tuple}
         n, n, to(Int32.(rows)), to(Int32.(cols)), to([fill(4.0f0, n); fill(-1.0f0, 2n-2)]),
     )
     sparse_mv, sparse_mm_mv = matrix*angles, (matrix*matrix)*angles
+    batches = sparse_batch_results(to, matrix, angles)
+    buffers = sparse_buffer_results(to)
+    reblocked = sparse_reblock_results(to)
+    inverse = fsai_results(to)
     triangle_form, edge_mass, triangle_tensor = fem_results(to, nodes, triangles)
     tetrahedron_form, face_mass, tetrahedron_tensor = fem_results(to, nodes, tetrahedra)
     sampled = texture_results(to, texcoords, levels)
@@ -401,21 +427,35 @@ function run_cases(to::F, inputs::I; ad=false) where {F,I<:Tuple}
         geometry,
         intersections,
         groups...,
+        winding...,
         motion...,
+        jet_stats...,
+        newton_stats...,
+        tiles...,
         volume,
         sparse_fields...,
+        nets...,
+        transfers...,
+        rebuilds...,
+        copies...,
         projections...,
         array_ops,
         reductions,
         indexed...,
         sparse_mv,
         sparse_mm_mv,
+        batches...,
+        operator_results(to, angles)...,
+        buffers...,
+        reblocked...,
+        inverse...,
         triangle_form,
         edge_mass,
         tetrahedron_form,
         face_mass,
         triangle_tensor,
         tetrahedron_tensor,
+        fem_quadratic_results(to)...,
         sampled...,
         adam,
         sgd,
@@ -438,6 +478,18 @@ function compare(folder, result)
                 ref = reference(folder, String(name), eltype(data), size(data)...)
                 if eltype(data) <: Integer
                     @test data == ref
+                elseif name in (:solve_relative, :operator_relative)
+                    periodic = name == :operator_relative
+                    key = periodic ? :operator_solve : :solve_batch
+                    x = result[key]
+                    other = reference(folder, String(key), eltype(x), size(x)...)
+                    angles = reference(folder, "angles", Float32, size(x, 1))
+                    @testset "JWarp" begin
+                        check_relative_residuals(angles, x, data; periodic)
+                    end
+                    @testset "Warp" begin
+                        check_relative_residuals(angles, other, ref; periodic)
+                    end
                 else
                     if name == :geometry
                         # Inside/outside, one-based ray face and neighbor/ray counts.
@@ -452,7 +504,7 @@ function compare(folder, result)
                         @test data[2:3, :] == ref[2:3, :]
                     end
                     diff = maximum(norm, data .- ref)
-                    println(rpad(String(name), 20), "max absolute error = ", diff)
+                    println(rpad(String(name), 23), " max absolute error = ", diff)
                     if name == :textures && isfile(joinpath(folder, "textures_cpu"))
                         cpu = reference(folder, "textures_cpu", eltype(data), size(data)...)
                         # CUDA texture hardware can differ from Warp's own

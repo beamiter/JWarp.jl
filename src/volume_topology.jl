@@ -198,15 +198,15 @@ end
     volume_sample_grad_index(volume, p, mode, data, background)
 
 Kernel form of external-field sampling. Return value and index-space
-gradient. Supply a vector of length `volume_voxel_count(volume)` with
+gradient. Supply a vector of length `volume_capacity(volume)` with
 matching precision and a background value of its element type.
 """
 Base.@propagate_inbounds function volume_sample_grad_index(v::_AbstractVolume{T}, p::Vec3{T},
     mode::VolumeInterpolation, data::AbstractVector{E}, background::E) where {T,E}
     @boundscheck begin
         Base.require_one_based_indexing(data)
-        length(data) == volume_voxel_count(v) ||
-            throw(DimensionMismatch("field length must match the voxel count"))
+        length(data) == volume_capacity(v) ||
+            throw(DimensionMismatch("field length must match the voxel capacity"))
         _volume_type(E) == T || E === Int32 || throw(ArgumentError("field precision mismatch"))
     end
     return volume_sample_grad(_volume_field(v, data, background), p, mode)

@@ -6,6 +6,17 @@ CUDA.functional() || error("CUDA parity tests require a functional GPU")
 CUDA.allowscalar(false)
 include("portable.jl")
 include("streams.jl")
+include("sort_workspace_cuda.jl")
+include("mesh_winding_cuda.jl")
+include("spatial_workspace_cuda.jl")
+include("prepared_solve_cuda.jl")
+include("fsai_cuda.jl")
+include("sparse_buffer_cuda.jl")
+include("sparse_pattern_cuda.jl")
+include("isosurface_cuda.jl")
+include("volume_transfer_cuda.jl")
+include("volume_workspace_cuda.jl")
+include("tile_factors_cuda.jl")
 @testset "CUDA runtime" begin
     x = CUDA.CuArray(fill(zero(Vec3f), 1025))
     v, a = copy(x), CUDA.CuArray(fill(Vec3f(1, 0, 0), length(x)))
@@ -104,4 +115,4 @@ end
     end
 end
 
-test_backend(CUDA.CuArray)
+"--extras-only" in ARGS || test_backend(x -> CUDA.CuArray(x))

@@ -135,16 +135,20 @@ function fem_boundary(space::P1Space{N}) where {N}
     return P1Space(space.points, sides)
 end
 
-@kernel function _boundary_vertices!(mask, flags, space, ::Val{N}) where {N}
+@inline _fem_endpoints(::P1Space, i) = (i, i)
+
+@kernel function _boundary_nodes!(mask, flags, space, ::Val{N}) where {N}
     i = @index(Global, Linear)
+    M = fieldcount(eltype(space.cells))
     @inbounds begin
         found = false
         for k in space.starts[i]:(space.starts[i+1]-1)
-            slot = Int(space.incident[k])
-            start = (slot÷N)*N
+            cell, slot = divrem(Int(space.incident[k]), M)
+            a, b = _fem_endpoints(space, slot+1)
             for j in 1:N
-                # Facet j contains every local vertex except j.
-                found |= (slot != start+j-1) & !iszero(flags[start+j])
+                # Facet j contains all vertices except j. A midpoint is
+                # on the facet exactly when both its endpoints are.
+                found |= (a != j && b != j) & !iszero(flags[cell*N+j])
             end
             found && break
         end
@@ -152,10 +156,10 @@ end
     end
 end
 
-"""Return a Boolean vector marking vertices on exterior facets of a triangular or tetrahedral space."""
-function fem_boundary_mask(space::P1Space{N}) where {N}
-    flags = _boundary_flags(space)
-    mask = similar(space.starts, Bool, length(space.points))
-    launch!(_boundary_vertices!, mask, flags, space, Val(N); tape=nothing)
+"""Mark the nodes on exterior facets of a triangular or tetrahedral space."""
+function fem_boundary_mask(space::_SimplexSpace{N}) where {N}
+    flags = _boundary_flags(_fem_geometry(space))
+    mask = similar(space.starts, Bool, fem_dof_count(space))
+    launch!(_boundary_nodes!, mask, flags, space, Val(N); tape=nothing)
     return mask
 end

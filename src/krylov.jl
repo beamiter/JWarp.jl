@@ -63,29 +63,32 @@ function _verify_residual!(r, a, x, b, k, threshold, limit)
 end
 
 """
-    cr!(x, A, b; M=nothing, tol, atol=0, maxiter=length(b), workspace=CRWorkspace(x))
+    cr!(x, A, b; M=nothing, tol, atol=0, maxiter=length(b), restart=nothing, workspace=CRWorkspace(x))
 
 Conjugate residual iteration for a symmetric system. M applies an optional
 symmetric positive definite inverse preconditioner. Indefinite problems can
-break down. Inspect the returned KrylovResult.
+break down. A positive `restart` interval periodically recomputes the true
+residual and resets both search directions. Inspect the returned KrylovResult.
 """
 function cr!(x::AbstractVector{E}, a, b::AbstractVector{E};
     M=nothing, tol::Real=sqrt(eps(_scalar_type(E))), atol::Real=0,
-    maxiter::Integer=length(b), workspace::CRWorkspace=CRWorkspace(x)) where {E}
+    maxiter::Integer=length(b), restart::Union{Nothing,Integer}=nothing,
+    workspace::CRWorkspace=CRWorkspace(x)) where {E}
+    interval = _restart_interval(restart)
     r, z, p, az, ap, map = _buffers(workspace)
     residual, threshold, status = _solver_setup(x, a, b, M, workspace, tol, atol, maxiter, r)
     status === nothing || return status
-    restart, previous = true, zero(residual)
+    reset, previous = true, zero(residual)
     for k in 1:Int(maxiter)
         _apply!(z, M, r)
         _apply!(az, a, z)
         rho = array_inner(z, az)
         isfinite(rho) || return _failed(k-1, residual, :nonfinite)
         iszero(rho) && return _failed(k-1, residual)
-        if restart
+        if reset
             copyto!(p, z)
             copyto!(ap, az)
-            restart = false
+            reset = false
         else
             beta = rho/previous
             p .= z .+ beta .* p
@@ -100,10 +103,11 @@ function cr!(x::AbstractVector{E}, a, b::AbstractVector{E};
         x .+= alpha .* p
         r .-= alpha .* ap
         residual = sqrt(array_inner(r, r))
-        if residual <= threshold || !isfinite(residual) || k == maxiter
+        if residual <= threshold || !isfinite(residual) || k == maxiter ||
+           (interval > 0 && k % interval == 0)
             residual, status = _verify_residual!(r, a, x, b, k, threshold, maxiter)
             status === nothing || return status
-            restart = true
+            reset = true
         end
     end
     return _failed(Int(maxiter), residual, :iteration_limit)

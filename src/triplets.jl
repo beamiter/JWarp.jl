@@ -143,7 +143,8 @@ end
     k = @index(Global, Linear)
     @inbounds begin
         range = groups[k]
-        value = source[order[first(range)]]
+        # A recorded capacity buffer may have an inactive tail.
+        value = isempty(range) ? zero(eltype(dest)) : source[order[first(range)]]
         for i in (first(range)+1):last(range)
             value += source[order[i]]
         end

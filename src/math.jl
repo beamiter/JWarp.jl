@@ -3,20 +3,20 @@
 abstract type AbstractVec{N,T} <: StaticArrays.FieldVector{N,T} end
 
 """A packed two-component floating point vector."""
-struct Vec2{T<:AbstractFloat} <: AbstractVec{2,T}
+struct Vec2{T<:_VecScalar} <: AbstractVec{2,T}
     x::T
     y::T
 end
 
 """A packed three-component floating point vector with fields x, y and z."""
-struct Vec3{T<:AbstractFloat} <: AbstractVec{3,T}
+struct Vec3{T<:_VecScalar} <: AbstractVec{3,T}
     x::T
     y::T
     z::T
 end
 
 """A packed four-component floating point vector."""
-struct Vec4{T<:AbstractFloat} <: AbstractVec{4,T}
+struct Vec4{T<:_VecScalar} <: AbstractVec{4,T}
     x::T
     y::T
     z::T
@@ -32,9 +32,9 @@ const Vec4f, Vec4d = Vec4{Float32}, Vec4{Float64}
 Vec2(x::Real, y::Real) = Vec2(promote(float(x), float(y))...)
 Vec3(x::Real, y::Real, z::Real) = Vec3(promote(float(x), float(y), float(z))...)
 Vec4(x::Real, y::Real, z::Real, w::Real) = Vec4(promote(float(x), float(y), float(z), float(w))...)
-@inline Vec2{T}(s::Real) where {T<:AbstractFloat} = Vec2{T}(s, s)
-@inline Vec3{T}(s::Real) where {T<:AbstractFloat} = Vec3{T}(s, s, s)
-@inline Vec4{T}(s::Real) where {T<:AbstractFloat} = Vec4{T}(s, s, s, s)
+@inline Vec2{T}(s::Real) where {T<:_VecScalar} = Vec2{T}(s, s)
+@inline Vec3{T}(s::Real) where {T<:_VecScalar} = Vec3{T}(s, s, s)
+@inline Vec4{T}(s::Real) where {T<:_VecScalar} = Vec4{T}(s, s, s, s)
 
 # Scalar arithmetic intentionally keeps the vector precision, as in v0.1.
 @inline Base.:*(a::AbstractVec{N,T}, s::Real) where {N,T} = a .* T(s)

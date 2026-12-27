@@ -230,6 +230,8 @@ for T in (Float32, Float64)
 end
 
 include("enzyme_composite.jl")
+include("enzyme_jets.jl")
+include("enzyme_views.jl")
 
 function test_record_command(to)
     @testset "Prepared launch snapshots on $to" begin

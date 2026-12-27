@@ -39,6 +39,24 @@ function test_krylov(to)
             @test_throws ArgumentError solve!(x, a, x; workspace=work)
             @test_throws ArgumentError solve!(x, a, rhs; tol=-1, workspace=work)
         end
+        for solve! in (cg!, cr!)
+            b = symmetric*to(reference)
+            fill!(x, zero(T))
+            result = solve!(x, symmetric, b; restart=3, tol, maxiter=80)
+            @test result.converged && result.iterations > 3
+            @test norm(Array(b)-Array(symmetric*x)) <= tol*norm(Array(b))
+            @test Array(x) ≈ reference rtol=3tol
+            # Restarting after each step gives two independent one-step updates.
+            fill!(x, zero(T))
+            solve!(x, symmetric, b; maxiter=2, restart=1)
+            expected = copy(x)
+            fill!(x, zero(T))
+            solve!(x, symmetric, b; maxiter=1)
+            solve!(x, symmetric, b; maxiter=1)
+            @test Array(x) ≈ Array(expected)
+            @test_throws ArgumentError solve!(x, symmetric, b; restart=0)
+            @test_throws ArgumentError solve!(x, symmetric, b; restart=true)
+        end
         rhs = asymmetric*to(reference)
         fill!(x, T(0))
         result = gmres!(x, asymmetric, rhs; restart=2, tol)

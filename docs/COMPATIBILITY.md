@@ -22,7 +22,8 @@ checked against Python Warp.
 | Streams and graphs | `stream=s`, `sync=true`, native `CUDA.capture`, `CUDA.instantiate`, `CUDA.launch` | Warm up the exact specialization and keep captured arrays alive. For explicit stream arguments, use the same stream for the graph capture. See [stream tests](../test/streams.jl). See [graph tests](../test/cuda.jl). |
 | Atomic updates | `atomic_add!`, `atomic_sub!`, `atomic_min!`, `atomic_max!` | The return value is the previous value. Use a one-based linear index. Operation and type support depend on hardware. |
 | Cooperative kernels | `@localmem`, `@private`, `@groupsize`, `@synchronize`, `tile_matmul!` | The tiled multiply supports 2D matrices and (rows, cols, batch) arrays. It uses workgroup memory. Warp's full tile compiler and tensor-core code generation are outside this subset. |
-| `wp.Tape`, optimizers | `record!`, `backward!`, `jvp`, `gradient`, `Adam`, `SGD` | Read [the differentiation guide](AD.md) before porting mutations or reductions. |
+| Dense tile algebra | `tile_lu`, `tile_ldlt`, `tile_cholesky`, matching solves and `tile_diag_add` | [Array routines](TILE_FACTORS.md) factor up to 64 rows with the batch dimension last. Inside kernels use static matrices and packed vectors for an individual system. |
+| `wp.Tape`, optimizers | `record!`, `backward!`, `jvp`, `gradient`, `Adam`, `SGD` | Read [the differentiation guide](AD.md) before porting mutations or reductions. Use [`tape_view`](TAPE_VIEWS.md) to retain the parent of an array slice. |
 
 An empty domain skips the kernel. Default launches are asynchronous where
 the backend supports it. Every argument with managed storage must be on the
@@ -69,7 +70,12 @@ when executing the command. A tape or CUDA graph records the arguments
 at execution time. Later command changes affect only future launches.
 Keep the original arrays alive when replaying a CUDA graph.
 
-### Indexed arrays
+### Views and indexed arrays
+
+Use [`tape_view`](TAPE_VIEWS.md) to keep a slice tied to its parent on
+either backend. `array_copy!(dest, src; dest_offset, src_offset, count)`
+copies in Julia linear order. Offsets start at one. `count=0` means the
+entire source length. Use distinct parent arrays on the same backend.
 
 Use `IndexPlan` and `IndexedArray` for the read side of `wp.indexedarray`.
 Supply one selection per axis. The result shares data with its parent and
@@ -103,6 +109,12 @@ tape replay. The [radius fit](../examples/fit_radii.jl) uses repeated
 indices to combine contributions from multiple contacts.
 
 ## Math, layouts and random streams
+
+- [Local differentiation](JETS.md) uses `JetSpace` and `JetSpace2`.
+  `jet_seed` gives independent variables. `jet_directional` accepts custom
+  tangent directions. Both run inside kernels without an external AD package.
+  [Local Newton solves](NEWTON.md) use the same derivatives for roots
+  and constrained projections.
 
 - `Vec2f`, `Vec3f`, `Vec4f`, `Quatf`, `Transformf` and `SpatialVectorf`
   are packed Float32 values. Replace the final f with d for Float64. Prefer
@@ -174,13 +186,15 @@ world-space axes and positions are already available.
 | Rays | Sphere, plane, AABB and triangle queries use `origin + t*direction`. A zero direction misses. A primitive miss has `hit=false` and infinite t. Triangle and mesh limits are exclusive. |
 | Closed intersections | `intersect_aabb_aabb`, `intersect_seg_aabb`, `intersect_tri_aabb`, `intersect_seg_tri`, `intersect_tri_tri`, `intersect_tri_tri_self`. Endpoints, coplanar overlap and tangency count. |
 | `BVH` | Build from closed boxes or vectors of lower and upper bounds. The default uses median partitioning on CPU and Morton ordering on the device. Both use stackless traversal and bottom-up refit. AABB, ray and sphere iterators yield original one-based item IDs. |
-| `Mesh` | Pass a vector of points and face triples, consecutive flat indices, or a 3×N matrix. For Warp topology pass `index_base=0`. The converted topology is copied. Positions and optional velocities are shared. Call `refit!(mesh)` after moving vertices or `rebuild!(mesh)` to also reorder the hierarchy. |
+| `Mesh` | Pass a vector of points and face triples, consecutive flat indices, or a 3×N matrix. For Warp topology pass `index_base=0`. The converted topology is copied. Positions and optional velocities are shared and must retain their lengths. Call `refit!(mesh)` after moving vertices or `rebuild!(mesh)` to also reorder the hierarchy. |
 | Mesh hits | Check `result` before using `face`. Face 0 denotes a miss. Weights of a,b,c are u,v,1−u−v. The lowest face wins exact ties. `mesh_get_point` takes a flat face-vertex slot. Mesh box and sphere queries return broad-phase candidates. |
 | Batched rays | `batch_mesh_rays!` accepts a destination of `MeshQueryRay` records or a vector of floating point ray parameters. The latter can write `uv` and `normals`, is differentiable and uses `max_t` as the miss value. |
 | Mesh distances | `mesh_query_point_no_sign` skips collapsed faces. The cutoff is strict. `mesh_query_point` uses first-hit face orientation votes along +x,+y,+z for a closed mesh with outward winding. Negative sign means inside. `batch_mesh_distances!` returns the cutoff on a miss. |
-| Alternative signs | `mesh_query_point_sign_parity` uses deterministic perturbed rays. Ray counts include all hit triangles, including ties on shared edges. `mesh_query_point_sign_normal` uses an angle-weighted pseudo-normal with tolerance relative to the closest face. `mesh_query_point_sign_winding_number` sums solid angles directly and ignores the approximation accuracy parameter. Surface signs can be ambiguous. |
+| Alternative signs | `mesh_query_point_sign_parity` uses deterministic perturbed rays. `mesh_query_point_sign_normal` uses an angle-weighted pseudo-normal. `mesh_query_point_sign_winding_number` uses oriented solid angles with optional [hierarchical acceleration](#mesh-signs-and-winding-numbers). Surface signs can be ambiguous. |
 | `HashGrid` | Build with points, positive cell width and optional Int32 group labels. Queries iterate candidates in cells touching a search box. Apply an exact distance test for spherical neighborhoods. `count_neighbors!` uses a closed radius and excludes self by default. Call `rebuild!` after moving points. The grid retains its size. |
 | `Volume` | Dense 3D arrays share storage. Sparse integer triples and values are sorted and copied. Coordinate (0,0,0) maps to data[1,1,1] by default. Voxel coordinates denote centers. Missing voxels return background. `volume_store!` updates existing values only. This storage does not read or write NanoVDB files. |
+| `IsoSurfaceNets` and `IsoSurfaceMarchingCubes` | `surface_nets` extracts triangles or quads. `marching_cubes` produces triangles with edge vertices. Use a [prepared topology or workspace](ISOSURFACE.md) for graph capture. Different triangulations can share the same oriented contours. |
+| Sparse isosurfaces | Extract from ordered corner samples with `sparse_marching_cubes_from_cells`, or sample a callable field in batches with `sparse_marching_cubes`. [Sparse cells and octree](SPARSE_ISOSURFACE.md) |
 
 For volume interpolation `VOLUME_CLOSEST` rounds ties away from zero.
 `VOLUME_LINEAR` interpolates eight voxels, including background at
@@ -192,18 +206,41 @@ matrices and spaces must retain their size and topology.
 
 Use `builder=:morton` or `builder=:median` on a mesh or BVH to override
 the default. The median builder stages the boxes on the host. The Morton
-builder computes overall bounds, sorts 30-bit centroid codes with the item
+builder computes bounding boxes, sorts 30-bit centroid codes with the item
 ID as a tiebreaker, and fills a complete binary tree on the array backend.
-Validation and global bounds require reductions. Refit avoids the sort
+Validation and ungrouped bounds require reductions. Refit avoids the sort
 and assumes valid new geometry. A large deformation can degrade traversal
 performance until the hierarchy is rebuilt.
+
+### Rebuilding spatial indices in a CUDA graph
+
+Construct a `BVHRebuildWorkspace` for a mesh or tree and warm up
+`rebuild!(mesh, work; check=false)` or
+`rebuild!(tree, work, boxes; check=false)` before capture. The workspace
+uses Morton ordering. Its device reductions and sorting scratch allow
+replay with changing positions. It preserves grouping, face IDs and
+optional winding moments. Use distinct scratch for concurrent streams.
+
+The default `check=true` reads a count and throws on invalid bounds. With
+`check=false`, inspect `Array(work.status)[1]` after replay. A nonzero
+value counts invalid primitives. The hierarchy retains its previous
+bounds and moments. Restore or correct any nonfinite input vertices before
+using that mesh, since the mesh shares the caller's point array.
+
+For hash grids use `scratch = HashGridWorkspace(grid)` and
+`rebuild!(grid, scratch, points)`. Nonfinite points are excluded from
+queries. The [graph checks](../test/spatial_workspace_cuda.jl) update
+both types of spatial indices without reading a count during capture.
 
 ### Independent scenes in one BVH
 
 Supply `groups=labels` to `BVH` or `Mesh`, one integer label per item or
 face. Labels must fit Int32. Both builders keep each label in a consecutive
 range of the depth-first leaf order. Refit and rebuild preserve labels and
-original IDs. Omit the query selector to search the whole tree.
+original IDs. Each group's Morton codes use its own bounding box. This
+preserves local spatial resolution even when scenes are far apart. The
+tree caches the label permutation across rebuilds. Omit the query selector
+to search the whole tree.
 
 Inside a kernel use `bvh_get_group_root(tree, label)` or
 `mesh_get_group_root(mesh, label)`. The result is an opaque selector, valid
@@ -228,6 +265,58 @@ origins = fill(Vec3f(0.25,0.25,2), 3)
 depths = zeros(Float32,3)
 batch_mesh_rays!(depths, mesh, origins, fill(-w,3); groups=[7,3,9], max_t=10)
 @assert depths == [2,1,10]
+```
+
+### Mesh signs and winding numbers
+
+`batch_mesh_points!` and `batch_mesh_distances!` accept the same sign
+options. Distance derivatives hold the selected face and sign fixed.
+The [shell example](../examples/shell_classification.jl) extracts a
+nested surface, moves it and checks translation invariance of the gradients.
+
+| `signed` | Scalar query | Optional keywords |
+| --- | --- | --- |
+| `false` | `mesh_query_point_no_sign` | Unsigned distance |
+| `true` | `mesh_query_point` | Majority vote of first-hit orientations along the positive coordinate axes |
+| `:parity` | `mesh_query_point_sign_parity` | `n_sample=1`, `perturbation_scale=0.1`. All triangle hits count, including shared edges. |
+| `:normal` | `mesh_query_point_sign_normal` | `epsilon=0.001` times the mean edge length of the closest face |
+| `:winding` | `mesh_query_point_sign_winding_number` | `accuracy=2`, `threshold=0.5` |
+
+`mesh_winding_number(mesh, p)` sums the signed solid angles divided by
+4π. The value is approximately one inside an outward-oriented closed
+surface and zero outside. A reversed inner surface cancels the outer
+contribution in a cavity. The sign query classifies values strictly
+greater than the threshold as inside. The winding number is singular on
+the surface, and an open surface generally gives fractional values.
+
+`Mesh(points, faces; support_winding_number=true)` stores 21 scalars per
+internal node for a second-order expansion. Leaves are evaluated directly.
+An internal node is eligible only when its whole subtree belongs to the
+requested group and its box center is farther than `accuracy` times the
+radius of its enclosing sphere. Higher accuracy expands more subtrees.
+For classification, a truncation estimate near the threshold triggers
+a second pass with twice the accuracy and, if still ambiguous, a direct
+sum. This estimate covers expansion error in exact arithmetic. Floating
+point rounding and surface singularities still apply. The approximation
+can differ from Warp near a threshold because the hierarchies can differ.
+
+Use `mesh_winding_number(mesh, p; accuracy=Inf)` for a direct sum even
+when moments are available. Without `support_winding_number=true`, JWarp
+always uses the direct sum for these queries. Call `refit!(mesh)` after
+moving points. It updates both bounds and moments in existing storage
+and supports CUDA graph capture. `rebuild!(mesh)` also reorders the leaves.
+
+```julia
+using JWarp
+
+u, v, w = Vec3f(1,0,0), Vec3f(0,1,0), Vec3f(0,0,1)
+faces = [(1,3,2), (1,2,4), (1,4,3), (2,3,4)]
+m = Mesh([Vec3f(0),u,v,w], faces; support_winding_number=true)
+p = [Vec3f(0.125), Vec3f(2)]
+d = zeros(Float32, length(p))
+batch_mesh_distances!(d, m, p; signed=:winding, accuracy=4)
+@assert d[1] < 0 < d[2]
+@assert isapprox(mesh_winding_number(m, p[1]; accuracy=Inf), 1)
 ```
 
 ### Mesh intersections
@@ -256,6 +345,25 @@ traverse the BVH on the array backend. The allocating variant reads a
 single total to size its result. These discrete selections have no tape rule.
 
 ## Volumes
+
+For changing voxel sets, [`VolumeWorkspace`](VOLUME_WORKSPACES.md)
+reserves storage for point or tile allocation. `rebuild!` writes device
+status and active counts. Warp can return capacity-sized coordinate
+arrays. Compare just the active entries after sorting by coordinates.
+JWarp's `volume_voxels(workspace)` returns the active prefix in tree
+order. Use `volume_snapshot` to keep a static copy across rebuilds.
+
+For repeated integer lookups on a static field, build a
+[`VolumeLookupPlan`](VOLUME_TRANSFERS.md). For a rebuildable field,
+pass the sites directly. Preallocate a `VolumeStoreWorkspace` for
+deterministic overwrites during graph capture.
+`batch_volume_lookup!` reads a background value at missing sites.
+`batch_volume_store!` uses the last matching update, while
+`batch_volume_add!` accumulates repeated contributions. Both skip missing
+sites by default. Pass `accumulate_background=true` to the addition to
+update the one-element background array for missing sites.
+`sparse_marching_cubes(volume)` can [extract a surface](SPARSE_ISOSURFACE.md#extract-a-volume)
+from a scalar sparse volume.
 
 An `IndexVolume` corresponds to the active voxels of an index grid from
 `wp.Volume.allocate_by_voxels`. It stores signed Int32 coordinate triples
@@ -287,11 +395,12 @@ backward!(tape, y)
   deduplication. At exactly −0.5, world-point activation selects 0 while
   `VOLUME_CLOSEST` sampling selects −1. The two tie rules were checked
   separately with Warp 1.20.1.
-- `volume_voxels(v)` returns a copy in storage order. Sparse coordinates
+- `volume_voxels(v)` returns a copy in storage order. Static sparse grids
   sort lexicographically by (x, y, z). Dense data follows Julia column
   order. Match coordinates when exchanging fields since Warp can assign
-  different storage indices. JWarp lookup returns zero for a missing
-  voxel and a one-based index for an active voxel.
+  different storage indices. `volume_lookup_index` returns zero for a missing
+  voxel and a one-based index for an active voxel. `volume_lookup` returns
+  the value or the background.
 - `Volume(coords, values)` requires unique coordinates and copies the
   values in sorted order. `IndexVolume(coords)` merges duplicates and
   `volume_field(grid, values)` shares the value array. Device construction
@@ -300,8 +409,9 @@ backward!(tape, y)
 - In kernels, `volume_sample_index` and `volume_sample_grad_index` accept an
   external vector and a background value. The latter returns the value and
   gradient together. For batched derivatives see [the AD guide](AD.md).
-  The grid uses a binary search over sparse coordinates. Native NanoVDB
-  files and in-place rebuildable volume allocation are outside this subset.
+  A static grid uses binary search over sparse coordinates. To change
+  topology in place use `VolumeWorkspace`. Native NanoVDB file exchange
+  remains unsupported.
 
 ## Textures
 
@@ -370,7 +480,19 @@ The [comparison procedure](VALIDATION.md#compare-with-nvidia-warp) measures this
   the initial matrix with `bsr_from_triplets(plan, values)`, then call
   `bsr_assemble!(matrix, plan, new_values)`. Plan indices and values must
   use the same backend.
-- `bsr_mv!` and `mul!` write a vector. `bsr_axpy`, `bsr_mm` and the arithmetic
+- [Changing topology](SPARSE.md#changing-sparsity-during-replay) uses `BSRBuffer`
+  and `BSRTripletWorkspace`. `bsr_set_from_triplets!` and `bsr_set_transpose!`
+  reserve a total block capacity. Warp's padded format assigns capacity
+  per row. `bsr_compress` copies active storage into a new compact matrix.
+- [`bsr_copy` and `bsr_assign!`](SPARSE.md#converting-blocks-and-rebuilding-products)
+  convert block shape and precision. Passing a `BSRPatternWorkspace` to
+  `bsr_assign!`, `bsr_axpy!` or `bsr_mm!` rebuilds the destination pattern
+  in existing storage. Omit it for a fixed destination mask.
+- `bsr_mv!` and `mul!` write a vector or a matrix with one vector per
+  **column**. The output must be disjoint from the inputs. Use
+  `bsr_scale!` to change the stored coefficients in place. `transpose=true`
+  on `bsr_mv!` uses atomics. Supply `work_buffer` for exact in-place operation.
+  `bsr_axpy`, `bsr_mm` and the arithmetic
   operators create new matrices. With device indices, triplet grouping,
   transposition and symbolic sums and products run on the device. Reading
   the output block count to allocate storage synchronizes with the host.
@@ -382,12 +504,31 @@ The [comparison procedure](VALIDATION.md#compare-with-nvidia-warp) measures this
   system. M applies an inverse preconditioner. Operators can be matrices or
   functions writing `op!(out, input)`. Inspect the returned status. Scalar
   reductions synchronize execution. Convergence is checked with a recomputed
-  residual. Reuse `CGWorkspace(x)` for repeated solves.
+  residual. Reuse `CGWorkspace(x)` for repeated solves. Both `cg!` and
+  `cr!` accept a positive `restart` interval to periodically recompute the
+  residual and reset the search directions.
 - `cr!` accepts symmetric operators. `bicgstab!` and restarted `gmres!` also
   handle nonsymmetric problems with a fixed right inverse preconditioner.
   GMRES keeps the Krylov basis on the backend and updates the projected
-  system on the host. `solve_spd!` provides a differentiable solve when
-  the matrix is symmetric positive definite and stored as BSR.
+  system on the host. `solve_spd!` provides a differentiable solve for
+  one or several loads when the matrix is symmetric positive definite
+  and stored as BSR.
+- `KrylovSolve(A; nrhs, method=:cg)` prepares workspace and device
+  diagnostics for repeated solves. Use `solve!(X, plan, B; x0)`
+  for the equivalent of Warp's `plan.solve(B, X, x0)`. Right-hand
+  sides advance independently. Use `with_nrhs(plan, k)` to reuse workspace
+  for a shorter batch with its own diagnostics. See the [solver guide](SPARSE.md)
+  for mixed precision, graph capture, stopping criteria and limitations.
+- [`LinearOperator`](SPARSE.md#matrix-free-solves) wraps a dense matrix or
+  diagonal vector. Port a custom Warp `matvec(x, y, z, alpha, beta)` by
+  writing a function that computes one row of `A*x`. JWarp handles scaling,
+  accumulation and the loop over right-hand sides.
+- [`FSAI`](SPARSE.md#factorized-sparse-approximate-inverses) accepts compact
+  symmetric positive definite systems with Float32 or Float64 entries.
+  Construct with `reuse_pattern=true` to refit with `fsai_update!`.
+  With `defer_pattern=true` the first successful update selects the supports.
+  Later updates retain them. Optional compression to Float32 and CUDA
+  graph replay are supported.
 - `P1Space` covers scalar, continuous, piecewise linear nodal functions on
   segments, triangles in 3D and tetrahedra. `fem_assemble` combines mass
   and stiffness. Diffusion can be a scalar, a world-space `Mat33`, or a
@@ -398,13 +539,19 @@ The [comparison procedure](VALIDATION.md#compare-with-nvidia-warp) measures this
   symmetrically. Exact zero-measure cells contribute zero. Use valid,
   well-conditioned cells. A tape differentiates assembly, boundary data
   and field gradients at fixed topology. The [Poisson example](../examples/fem_poisson.jl)
-  measures error under refinement. This API has no general variational-form
-  compiler or higher-order spaces.
+  measures error under refinement.
+- [`P2Space`](FEM_QUADRATIC.md) adds one field degree of freedom per
+  distinct edge. The geometry remains affine. `fem_node_positions`,
+  `fem_value!` and `fem_gradient!` expose nodal coordinates and samples.
+  Assembly supports quadratic basis functions on segments, triangles and
+  tetrahedra. Both P1 and P2 use explicit forms. A general variational
+  form compiler is outside this API.
 
 With device points and cell tuples, connectivity and the matrix pattern
-are built on the device. Host-supplied cells are indexed on the host.
-`fem_boundary_mask(space)` marks the vertices of edges or faces incident
-to exactly one cell. `fem_boundary(space)` builds a space on those facets
+are built on the device. Host-supplied cells are indexed on the host for
+P1. P2 constructs its edge numbering and topology on the points' backend.
+For triangles and tetrahedra, `fem_boundary_mask(space)` marks the nodes of edges or faces incident
+to exactly one cell, including P2 edge midpoints. `fem_boundary(space)` builds a space on those facets
 with the same global node numbering. Interior nodes remain present with
 zero contribution. Each cell needs distinct vertex IDs for these operations.
 The facet orientation follows the parent orientation.

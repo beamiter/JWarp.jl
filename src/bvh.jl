@@ -78,9 +78,8 @@ function _build_bvh(boxes::Vector{AABB{T}}, prototype, groups) where {T}
     all(_valid, boxes) || throw(ArgumentError("bounds must be finite and ordered"))
     nodes = Vector{_BVHNode{T}}(undef, max(0, 2n-1))
     if n > 0
-        ids = collect(Int32(1):Int32(n))
+        ids = groups === nothing ? collect(Int32(1):Int32(n)) : Array(groups.order)
         labels = groups === nothing ? nothing : _host_vector(groups.labels)
-        labels === nothing || sort!(ids; by=i -> labels[i])
         _build_subtree!(nodes, boxes, ids, 1, 0, labels)
     end
     return BVH(_copy_like(prototype, nodes), groups)
@@ -192,10 +191,13 @@ end
     end
 end
 
-@kernel function _update_parents!(nodes, first)
+@inline _rebuild_valid(::Nothing) = true
+@inline _rebuild_valid(status) = @inbounds iszero(status[1])
+
+@kernel function _update_parents!(nodes, first, status)
     j = @index(Global, Linear)
     i = first + j - 1
-    @inbounds begin
+    @inbounds if _rebuild_valid(status)
         old = nodes[i]
         bounds = union(nodes[2i].bounds, nodes[2i+1].bounds)
         nodes[i] = _BVHNode(bounds, old.item, old.escape)
@@ -220,12 +222,12 @@ function _refit!(bvh::BVH, data, extra; workgroupsize=256, sync=false, stream=no
     return _update_tree!(bvh; workgroupsize, sync, stream)
 end
 
-function _update_tree!(bvh::BVH; workgroupsize=256, sync=false, stream=nothing)
+function _update_tree!(bvh::BVH; workgroupsize=256, sync=false, stream=nothing, status=nothing)
     # A launch per level provides a device-wide barrier without host reads.
     last = length(bvh)-1
     while last > 0
         first = prevpow(2, last)
-        launch!(_update_parents!, bvh.nodes, first; ndrange=last-first+1,
+        launch!(_update_parents!, bvh.nodes, first, status; ndrange=last-first+1,
             workgroupsize, stream, sync=sync && first==1, tape=nothing)
         last = first-1
     end

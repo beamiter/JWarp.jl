@@ -39,8 +39,8 @@ function Adapt.adapt_structure(to, a::Vec3SoA{T}) where {T}
 end
 
 _buffers(a::Vec3SoA) = (a.x, a.y, a.z)
-_tape_leaves(a::Vec3SoA) = _buffers(a)
-_map_tape(f, a::Vec3SoA) = Vec3SoA(map(f, _buffers(a))...)
+_tape_leaves(a::Vec3SoA) = _tape_leaves(_buffers(a))
+_map_tape(f, a::Vec3SoA) = Vec3SoA(_map_tape(f, _buffers(a))...)
 function _derivative_buffer(buffers, a::Vec3SoA{T}) where {T}
     x, y, z = map(v -> _derivative_buffer(buffers, v), _buffers(a))
     return Vec3SoA{T,typeof(x),typeof(y),typeof(z)}(x, y, z)
@@ -65,7 +65,8 @@ _scatter_storage(::Type, a::Vec3SoA) = a
 end
 _fill_seed!(a::Vec3SoA, seed) = foreach(fill!, _buffers(a), Tuple(seed))
 _copy_seed!(a::Vec3SoA, seed) = launch!(_pack_points!, a, seed; tape=nothing)
-_copy_seed!(a::DenseArray, seed::Vec3SoA) = launch!(_pack_points!, a, seed; tape=nothing)
+_copy_seed!(a::Union{DenseArray,SubArray}, seed::Vec3SoA) =
+    launch!(_pack_points!, a, seed; tape=nothing)
 _check_device(a::Vec3SoA) = foreach(_check_device, _buffers(a))
 _check_writable(a::Vec3SoA) = foreach(_check_writable, _buffers(a))
 get_backend(a::Vec3SoA) = get_backend(a.x)

@@ -48,7 +48,7 @@ function (m::_Jacobi)(out, x)
 end
 
 """Build an inverse block-diagonal preconditioner for a square BSR matrix."""
-function jacobi_preconditioner(a::BSRMatrix{B}) where {B}
+function jacobi_preconditioner(a::_BlockRows{B}) where {B}
     rows, cols = _block_shape(B)
     a.nrow == a.ncol && rows == cols ||
         throw(DimensionMismatch("Jacobi requires a square matrix with square blocks"))
@@ -61,7 +61,7 @@ _finite_block(v::StaticArrays.StaticMatrix) = all(isfinite, v)
 
 # Operators may be matrices with mul! methods or matrix-free in-place callables.
 _apply!(out, a, x) = a(out, x)
-_apply!(out, a::Union{AbstractMatrix,BSRMatrix}, x) = LinearAlgebra.mul!(out, a, x)
+_apply!(out, a::Union{AbstractMatrix,_BlockRows,LinearOperator}, x) = LinearAlgebra.mul!(out, a, x)
 _apply!(out, ::Nothing, x) = copyto!(out, x)
 
 function _residual!(r, a, x, b)
@@ -90,7 +90,13 @@ function _check_solve(x, a, b, m, work)
         end
     end
     for op in (a, m)
-        if op isa Union{AbstractMatrix,BSRMatrix}
+        # A callable may write its own scratch on every application. The
+        # original load and the other operator must survive these writes.
+        for v in _solve_private(op)
+            _check_noalias(v, b)
+            a === m || _check_noalias(v, op === a ? m : a)
+        end
+        if op isa Union{AbstractMatrix,_BlockRows,LinearOperator}
             size(op) == (n, n) || throw(DimensionMismatch("operator must be $n × $n"))
         elseif op isa _Jacobi
             _check_lengths(n, op.inverse)
@@ -126,34 +132,44 @@ function _solver_setup(x, a, b, m, workspace, tol, atol, maxiter, r)
     return residual, threshold, status
 end
 
+function _restart_interval(restart)
+    restart === nothing && return 0
+    !(restart isa Bool) && 0 < restart <= typemax(Int) ||
+        throw(ArgumentError("restart interval must be a positive integer"))
+    return Int(restart)
+end
+
 """
-    cg!(x, A, b; M=nothing, tol=sqrt(eps(T)), atol=0,
+    cg!(x, A, b; M=nothing, tol=sqrt(eps(T)), atol=0, restart=nothing,
         maxiter=length(b), workspace=CGWorkspace(x))
 
 Solve a symmetric positive definite system from the initial guess in `x`.
 Both A and the optional *inverse* preconditioner M may be matrices or
 callables writing `op!(out, input)`. They must use the current stream.
 Returns a `CGResult`. Stopping requires a recomputed residual norm at most
-`max(atol, tol*norm(b))`. Scalar reductions synchronize GPU execution.
+`max(atol, tol*norm(b))`. A positive `restart` interval periodically recomputes
+the residual and resets the search direction. Scalar reductions synchronize GPU execution.
 """
 function cg!(x::AbstractVector{E}, a, b::AbstractVector{E};
     M=nothing, tol::Real=sqrt(eps(_scalar_type(E))), atol::Real=0,
-    maxiter::Integer=length(b), workspace::CGWorkspace=CGWorkspace(x)) where {E}
+    maxiter::Integer=length(b), restart::Union{Nothing,Integer}=nothing,
+    workspace::CGWorkspace=CGWorkspace(x)) where {E}
     T = _scalar_type(E)
+    interval = _restart_interval(restart)
     r, z, p, ap = _buffers(workspace)
     residual, threshold, status = _solver_setup(x, a, b, M, workspace, tol, atol, maxiter, r)
     status === nothing || return status
 
-    restart = true
+    reset = true
     previous = zero(T)
     for k in 1:Int(maxiter)
         _apply!(z, M, r)
         rho = array_inner(r, z)
         isfinite(rho) || return CGResult(k-1, residual, false, :nonfinite)
         rho > 0 || return CGResult(k-1, residual, false, :invalid_preconditioner)
-        if restart
+        if reset
             copyto!(p, z)
-            restart = false
+            reset = false
         else
             beta = rho / previous
             p .= z .+ beta .* p
@@ -167,12 +183,12 @@ function cg!(x::AbstractVector{E}, a, b::AbstractVector{E};
         x .+= alpha .* p
         r .-= alpha .* ap
         residual = sqrt(array_inner(r, r))
-        if residual <= threshold || k == maxiter
+        if residual <= threshold || k == maxiter || (interval > 0 && k % interval == 0)
             # Repeated subtraction may drift below the true residual. Verify
             # before reporting convergence and restart if the check fails.
             residual, status = _verify_residual!(r, a, x, b, k, threshold, maxiter)
             status === nothing || return status
-            restart = true
+            reset = true
         end
         isfinite(residual) || return CGResult(k, residual, false, :nonfinite)
     end

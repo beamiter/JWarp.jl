@@ -6,6 +6,13 @@ produces gradients with respect to the **initial** contents of each array.
 This convention allows a simulation to overwrite its position and velocity
 at every step.
 
+For derivatives of a small local expression inside a kernel, seed its inputs
+with [jets](JETS.md). `JetSpace` propagates first derivatives and
+`JetSpace2` also propagates second derivatives. A kernel can read a Hessian
+and apply a Newton step in the same launch. See [localization](../examples/jet_localization.jl).
+For [converged local roots](NEWTON.md) use `newton_jvp` or `newton_vjp`
+to differentiate the equation at the solution.
+
 ## A trajectory in place
 
 Import Enzyme in an environment containing both packages. See the
@@ -67,8 +74,9 @@ separate initial velocity for each particle.
 - Replay leaves the final primal arrays and the supplied seeds intact.
   Calling a host function, assigning array elements, or broadcasting directly
   inside the scope does not create tape entries. Make state changes through
-  recorded operations. Do not resize recorded arrays, change topology,
-  mutate the same buffers from another task or use overlapping storage.
+  recorded operations. Do not resize recorded arrays or mutate them from
+  another task. Keep topology fixed except where a rule explicitly saves
+  it. For overlapping selections across operations use [views](TAPE_VIEWS.md).
   Use a single CUDA stream for recording and replay, or explicitly order the
   streams before reading or reusing their buffers.
 - `record!(tape; stream=s) do ... end` selects a CUDA stream for the whole
@@ -90,24 +98,37 @@ separate initial velocity for each particle.
 | `array_sum!` | Input array | Broadcasts the output adjoint along reduced dimensions. Use this form to keep a loss on the device. |
 | `array_inner!` | Both arrays | The same array can be used twice for a squared norm. |
 | `array_gather!`, `array_scatter_add!` | Source array, plus the old scatter destination unless `clear=true` | Fixed index plans, with repeated indices accumulated in input order. |
+| [`array_copy!`](TAPE_VIEWS.md) | Source window and untouched destination entries | One-based offsets, `count=0` for the full source length. Use disjoint parents with matching isbits elements on one backend. Reverse mode adds to the source and clears the old destination gradient inside the window. |
 | `array_scan!` | Input, including an in-place scan | Reverse uses the corresponding suffix sum. |
 | `tile_matmul!` | Both input matrices and the initial output, including batches | Float32 and Float64. The initial output's gradient is scaled by beta. |
-| `bsr_mv!` | `A.values`, input vector and initial output | Fixed sparsity. Shared columns accumulate adjoints with scalar atomics. |
+| [Tile factorizations and solves](TILE_FACTORS.md) | Input matrix or packed factor, and right-hand sides | Fixed LU or LDLᵀ pivots. Symmetric factors differentiate the selected triangle. |
+| `tile_diag_add`, `tile_diag_add!` | Matrix and diagonal vector | Shared diagonals accumulate contributions from all batch members. |
+| [Surface Nets and Marching Cubes](ISOSURFACE.md) | Scalar field samples contributing to the output vertices | Crossing edges and connectivity are fixed for the derivative of each extraction. A workspace can change topology between extractions. Threshold and coordinate bounds are constant. |
+| [Sparse Marching Cubes](SPARSE_ISOSURFACE.md) | Corner values or a field on the shared lattice | Fixed occupied cells and crossings. A shared node accumulates derivatives from incident edges. |
+| `bsr_mv!`, `bsr_scale!` | `A.values`, input vectors and initial output | Fixed sparsity. Batches accumulate matrix adjoints across right-hand sides. Shared columns accumulate input adjoints with scalar atomics. Scaling factors are constant. |
 | `bsr_from_triplets`, `bsr_assemble!`, `bsr_diag`, `bsr_get_diag`, `bsr_transposed` | Input values | Fixed triplet groups. Every duplicate receives the adjoint of the sum. Explicitly dropped zero groups have zero derivatives. |
-| `bsr_axpy!`, `bsr_mm!` and allocating counterparts | Both matrix value arrays, plus the initial product destination when beta is nonzero | Fixed output pattern. Shared operands are allowed. Product adjoints accumulate with scalar atomics. |
+| [Changing sparse buffers](SPARSE.md#changing-sparsity-during-replay) | Active input values to `bsr_set_from_triplets!`, `bsr_set_transpose!` and `bsr_compress` | Checked updates save the groups selected at each call. Integer connectivity and counts remain constant during differentiation. |
+| `bsr_copy`, `bsr_assign!` | Source blocks contributing to the selected destination pattern | Precision changes cast adjoints back to the source type. `structure_only=true` produces zero derivatives. |
+| `bsr_axpy!`, `bsr_mm!` and allocating counterparts | Both matrix value arrays, plus the initial product destination when beta is nonzero | Replay retains each buffer's pattern at recording time. Shared operands are allowed. Product adjoints accumulate with scalar atomics. |
 | `batch_mesh_distances!` | Query points and `mesh.points` | Fixed selected face and sign. Zero derivative at an exact surface point or a miss. Shared vertices use scalar atomics. |
 | `batch_mesh_rays!` with floating point output | Origins, directions and `mesh.points` | Ray parameter, optional barycentric weights and face normals. Fixed selected face. Misses have zero derivatives. |
 | `batch_volume_sample!` | Query points, `volume.data` and an optional one-element background array | Value and spatial gradient outputs. Fixed topology and transform. Nearest sampling has zero position derivative. Linear interpolation uses the positive-side derivative at knots. |
+| [Integer volume transfers](VOLUME_TRANSFERS.md) | Voxel values, updates and optional background | Each call records its resolved addresses. A store differentiates the last writer to each voxel. An addition differentiates all contributions, including missing sites when accumulating into the background. |
+| [`rebuild!(grid, points; field)`](VOLUME_WORKSPACES.md#replay-and-derivatives) | Field payload and optional trainable background | On success a reset passes every slot's sensitivity to the background. On failure it preserves the original adjoints. Samples recorded before a rebuild retain their original stencil. |
 | `batch_texture_sample!` | Sampling coordinates and a vector of mip levels | Texture values and scalar levels are constant. Linear filtering uses the right-hand derivative at knots. Closest filtering gives zero derivative in that variable. |
-| `fem_assemble`, `fem_assemble!` | Positions, per-cell scalar or tensor diffusion, and mass arrays | Consistent or lumped P1 mass. Topology and coefficients passed by value are constant. |
+| `fem_assemble`, `fem_assemble!` | Positions, per-cell scalar or tensor diffusion, and mass arrays | Consistent or lumped P1 and [P2](FEM_QUADRATIC.md) mass. Topology and coefficients passed by value are constant. |
+| `fem_node_positions!`, `fem_value!` | Vertex positions for nodes, field values for interpolation | Each midpoint splits its adjoint equally between its endpoints. Barycentric sample positions are constant. |
 | `fem_dirichlet!` | Initial matrix values, right hand side and prescribed array | Fixed boundary mask. A scalar prescription is constant. |
 | `fem_gradient!` | Nodal field and positions | Includes rotation of the tangent plane for embedded triangles. |
-| `solve_spd!` | BSR values and right hand side | Implicit derivative of a converged symmetric positive definite system. |
+| `solve_spd!` | BSR values and one or more right-hand sides | Implicit derivative of a converged symmetric positive definite system. |
+| `mul!(y, op, x, alpha, beta)`, `op*x` for `LinearOperator` | Dense or diagonal coefficients, input and original output | Sums coefficient gradients across columns. Custom row callbacks and prepared solves cannot be recorded. |
 
 Only differentiation of user-defined kernels via `launch!` requires Enzyme.
 All the built-in rules above work without it. Floating point atomic additions
-can differ by a few rounding units between runs. For general kernels, each
-active array must be passed once per launch. Do not record views,
+can differ by a few rounding units between runs. For general kernels, pass
+each active parent array once per launch. [`tape_view`](TAPE_VIEWS.md)
+retains the parent of a regular slice, including on CUDA. Different
+operations may use overlapping slices. Do not record
 shared-memory barriers, cross-worker reads of active inputs, or custom atomic
 updates. Passing composite objects such as a mesh directly through a user
 kernel is outside the current Enzyme path. Use the supported batch operation.
@@ -122,7 +143,7 @@ A component can be accessed separately in another launch in the same
 recording, including in a checkpoint segment. Seeding both x and one of
 its components in the same pass is an error. Built-in rules can also use
 `Vec3SoA` for vectors of 3D points or values, provided the three components
-are dense arrays. The [layout tests](../test/soa_ad.jl) cover reductions,
+have separate dense parents. The [layout tests](../test/soa_ad.jl) cover reductions,
 scans, mesh and volume queries, sparse multiplication, implicit solves and
 finite elements. Some operations pack a temporary array on the same backend.
 
@@ -133,7 +154,7 @@ derivative −1 for each radius. The [radius fitting example](../examples/fit_ra
 recovers unknown radii from tangency constraints without Enzyme.
 Choose test points away from coincidences, nearest-face ties and grazing hits
 when comparing a derivative to a centered finite difference. The tape does
-not differentiate CG iterations, grid construction, optimizer
+not differentiate CG iterations, discrete topology selection, optimizer
 updates or arbitrary Julia host code.
 
 ## Differentiating a sampled gradient
@@ -190,18 +211,29 @@ the gradient accuracy depends on the conditioning of A. The
 [inverse source example](../examples/fit_source.jl) combines a fixed finite
 element operator, this rule and SGD without Enzyme.
 
+For several loads, pass a matrix with one RHS per column. The same
+equations apply to all columns at once. The matrix product `-λ*x'` sums
+the contributions from every load into each stored block. The
+[diffusion example](../examples/batched_diffusion.jl) checks that sum
+against the analytic derivative of four heat equation modes.
+Prepared `solve!` and FSAI operations run outside the tape. To
+differentiate a solve, use `solve_spd!` with a symmetric positive
+definite BSR matrix. Pass `jacobi=true` for diagonal preconditioning.
+
 ## Differentiating a finite element model
 
 The [two-material example](../examples/fit_material.jl) records a parameter
 map, local stiffness assembly, boundary elimination and a solve. It uses
 two forward directions for a Gauss–Newton matrix and one backward pass for
 the least-squares gradient. Pass per-cell arrays to differentiate material
-coefficients. The adjoints of `space.points` give derivatives with respect
-to the input geometry. Cells must keep their connectivity and remain
+coefficients. Use `gradient(tape, points)` with the original vertex array
+to obtain geometry derivatives for P1 and P2. Cells must keep their connectivity and remain
 well-conditioned. Exactly collapsed cells contribute zero.
 
 When coordinates move, both cell measure and gradients of basis functions
-change. A constant translation has zero derivative. For segments and
+change. With fixed field and material values, a uniform translation
+preserves the assembled forms and field gradients. The coordinates
+returned by `fem_node_positions!` move with the geometry. For segments and
 embedded triangles the spatial gradient rotates with the tangent space.
 An exterior boundary space shares the same position arrays as its parent
 space, so their geometry derivatives accumulate together. The [finite element

@@ -56,6 +56,8 @@ end
 end
 
 function test_groups(to)
+    _test_group_morton(to, Float32)
+    _test_group_morton(to, Float64)
     @testset "Grouped BVH traversal, refit and rebuild on $to" begin
         rng = Random.Xoshiro(32)
         ids = Int32[-2, 0, 1, 7, 9, typemax(Int32)]
@@ -86,6 +88,51 @@ function test_groups(to)
 
     _test_group_mesh(to, Float32)
     _test_group_mesh(to, Float64)
+end
+
+function _test_group_morton(to, ::Type{T}) where {T}
+    @testset "Per-group Morton bounds ($T)" begin
+        # Interleave widely separated clusters and coincident centroids.
+        # Include runs on both sides of a workgroup boundary, with their
+        # first item unaligned, and labels at the limits of Int32.
+        counts = (1, 2, 127, 128, 129, 130, 255, 256, 257, 513, 2051)
+        ids = Int32[typemin(Int32), -90, -18, -7, -1, 0, 7, 11, 42, 137, typemax(Int32)]
+        rng = Random.Xoshiro(534)
+        labels = Int32[]
+        boxes = AABB{T}[]
+        for (i, n) in enumerate(counts), j in 1:n
+            push!(labels, ids[i])
+            p = Vec3{T}((i-6)*8192) + Vec3{T}(rand(rng, 0:7, 3)...)
+            push!(boxes, AABB(p, p+Vec3{T}(1)))
+        end
+        perm = Random.randperm(rng, length(labels))
+        labels, boxes = labels[perm], boxes[perm]
+        order(b) = collect(bvh_query_aabb(JWarp.Adapt.adapt(Array, b),
+            Vec3{T}(-65536), Vec3{T}(65536)))
+        # Each run must be ordered just like a tree built in isolation.
+        expected = Int[]
+        for id in ids
+            local_ids = findall(==(id), labels)
+            append!(expected, local_ids[order(BVH(boxes[local_ids]; builder=:morton))])
+        end
+        device_boxes = to(boxes)
+        tree = BVH(device_boxes; groups=to(labels), builder=:morton)
+        @test order(tree) == expected
+        @test Array(tree.groups.order) == sortperm(labels)
+        rebuild!(tree, device_boxes; builder=:median)
+        @test Array(tree.groups.order) == sortperm(labels)
+        rebuild!(tree, to(fill(first(boxes), length(boxes))); builder=:morton)
+        @test order(tree) == sortperm(labels)
+        rebuild!(tree, device_boxes; builder=:morton)
+        @test order(tree) == expected
+        # A long run with opposite finite extrema overflows a direct width.
+        xs = T[floatmax(T), -floatmax(T), 0, floatmax(T)/2, -floatmax(T)/2]
+        points = repeat([Vec3{T}(x) for x in xs], 29)
+        tree = BVH(to(points), to(points); groups=fill(-8, length(points)), builder=:morton)
+        host = JWarp.Adapt.adapt(Array, tree)
+        @test collect(bvh_query_aabb(host, Vec3{T}(-Inf), Vec3{T}(Inf))) ==
+            sortperm(getproperty.(points, :x))
+    end
 end
 
 function _test_group_mesh(to::F, ::Type{T}) where {F,T}

@@ -4,7 +4,7 @@
 # A scoped mesh shares positions, indices and bounds. Nested queries (the
 # sign rays, normal neighborhood and winding sum) use the same range.
 @inline _scoped_mesh(m::Mesh, root) =
-    Mesh(m.points, m.indices, m.velocities, _scoped_bvh(m.bvh, root))
+    Mesh(m.points, m.indices, m.velocities, _scoped_bvh(m.bvh, root), m.winding)
 @inline _intersects(::AABB, ::Nothing) = true
 @inline _winding_faces(b::BVH) = b.groups isa _GroupWindow ? _BVHQuery(b, nothing) : Base.OneTo(length(b))
 
@@ -36,8 +36,8 @@
 @inline mesh_query_point_sign_winding_number(m::Mesh, p::Vec3, limit::Real, accuracy::Real,
     threshold::Real,
     root::Integer) = mesh_query_point_sign_winding_number(_scoped_mesh(m, root), p, limit, accuracy, threshold)
-@inline mesh_winding_number(m::Mesh, p::Vec3, root::Integer) =
-    mesh_winding_number(_scoped_mesh(m, root), p)
+@inline mesh_winding_number(m::Mesh, p::Vec3, root::Integer; accuracy=2) =
+    mesh_winding_number(_scoped_mesh(m, root), p; accuracy)
 @inline mesh_sdf(m::Mesh, p::Vec3, limit::Real, root::Integer) = mesh_sdf(_scoped_mesh(m, root), p, limit)
 @inline mesh_sdf_gradient(m::Mesh, p::Vec3, limit::Real, root::Integer) =
     mesh_sdf_gradient(_scoped_mesh(m, root), p, limit)

@@ -10,8 +10,22 @@ from pathlib import Path
 import numpy as np
 import warp as wp
 from kinematics import articulation_results
+from winding import winding_results
 from textures import texture_results
+from sparse_batches import sparse_batch_results
+from sparse_buffers import sparse_buffer_results
+from sparse_reblock import sparse_reblock_results
+from fsai import fsai_results
+from isosurface import isosurface_results
+from jets import jet_results
+from newton import newton_results
+from tile_factors import tile_factor_results
+from fem_quadratic import fem_quadratic_results
 from volumes import sparse_volume_results
+from volume_transfer import volume_transfer_results
+from volume_workspace import volume_workspace_results
+from array_copy import copy_view_results
+from linear_operator import operator_results
 from warp import fem, optim, sparse, utils
 from warp import geometry as geom
 
@@ -454,6 +468,7 @@ def generate(folder, device):
     )
     save("intersections", intersections)
     group_results(folder, device, x0, vertices, indices)
+    winding_results(folder, device, v0)
     array_results(folder, device, angles)
 
     i, j, k = np.indices((8, 8, 8))
@@ -465,7 +480,15 @@ def generate(folder, device):
     wp.launch(sample_field, n, inputs=[field.id, v0], outputs=[volume], device=device)
     save("volume", volume)
     sparse_volume_results(folder, device, acc)
+    volume_transfer_results(folder, device)
+    volume_workspace_results(folder, device)
+    isosurface_results(folder, device)
     articulation_results(folder, device, x0, v0, acc, angles)
+    jet_results(folder, device, x0, v0, angles)
+    newton_results(folder, device, x0, v0, angles)
+    copy_view_results(folder, device, n)
+    operator_results(folder, device, angles)
+    tile_factor_results(folder, device)
 
     p = load("x", 3, wp.vec3, True)
     start = x0.numpy().copy()
@@ -512,7 +535,12 @@ def generate(folder, device):
     a = sparse.bsr_from_triplets(n, n, rows, cols, wp.array(vals, device=device))
     save("sparse_mv", sparse.bsr_mv(a, angles))
     save("sparse_mm_mv", sparse.bsr_mv(sparse.bsr_mm(a, a), angles))
+    sparse_batch_results(folder, device, a, angles)
+    sparse_buffer_results(folder, device)
+    sparse_reblock_results(folder, device)
+    fsai_results(folder, device)
     fem_results(folder, device, load("nodes", 3, wp.vec3))
+    fem_quadratic_results(folder, device)
     texture_results(
         folder, device, load("texcoords", 3, wp.vec3, True), load("levels", 1, wp.float32, True)
     )

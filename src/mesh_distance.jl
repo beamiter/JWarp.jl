@@ -9,14 +9,14 @@ struct _MeshDifferential{T}
 end
 
 @inline function _mesh_distance(m::Mesh{T}, p::Vec3{T}, cutoff::T, signed) where {T}
-    q = signed ? mesh_query_point(m, p, cutoff) : mesh_query_point_no_sign(m, p, cutoff)
+    q = _point_query(m, p, cutoff, signed)
     if !q.result
         ids = (Int32(0), Int32(0), Int32(0))
         return cutoff, _MeshDifferential(ids, zero(T), zero(T), zero(p))
     end
     ids = _face_indices(m, q.face)
     position = @inbounds mesh_eval_position(m, q.face, q.u, q.v)
-    s = signed ? q.sign : one(T)
+    s = signed === false ? one(T) : q.sign
     n = iszero(q.distance) ? zero(p) : s * normalize(p - position)
     return s * q.distance, _MeshDifferential(ids, q.u, q.v, n)
 end
@@ -56,7 +56,9 @@ end
 """
     batch_mesh_distances!(out, mesh, points; signed=true, max_dist=Inf, groups=nothing, tape=...)
 
-Compute signed distances or, for open surfaces, use `signed=false`. A miss
+Compute signed distances or, for open surfaces, use `signed=false`. Choose
+`signed=:winding`, `:parity` or `:normal` with the same method-specific
+keywords as [`batch_mesh_points!`](@ref). A miss
 returns `max_dist`. Tape replay differentiates query points and mesh vertices
 while holding the discrete face and sign choices fixed. The derivative is
 zero on the surface and on a miss. Shared vertex adjoints use atomic adds,
@@ -64,11 +66,12 @@ so floating point summation order may vary. Supply groups as one label or
 a vector of labels. A missing label gives a miss and zero derivatives.
 """
 function batch_mesh_distances!(out::AbstractVector{T}, m::Mesh{T}, points::AbstractVector{Vec3{T}};
-    signed::Bool=true, max_dist::Real=T(Inf), groups=nothing, workgroupsize=256,
-    sync=false, stream=nothing, tape::Union{Nothing,Tape}=_current_tape()) where {T}
+    signed::Union{Bool,Symbol}=true, max_dist::Real=T(Inf), groups=nothing, workgroupsize=256,
+    sync=false, stream=nothing, tape::Union{Nothing,Tape}=_current_tape(), options...) where {T}
     _check_lengths(length(out), out, points)
     _check_writable(out)
     _check_query_groups(m, length(out), groups)
+    rule = _mesh_sign(T, signed; options...)
     return _with_stream(get_backend(out), stream) do
         _check_noalias(out, m, points, groups)
         cutoff = T(max_dist)
@@ -79,7 +82,7 @@ function batch_mesh_distances!(out::AbstractVector{T}, m::Mesh{T}, points::Abstr
             _validate_tape_args(tape, (out, points, m.points))
             saved = similar(out, _MeshDifferential{T})
         end
-        launch!(_mesh_distances!, out, m, points, cutoff, signed, groups, saved;
+        launch!(_mesh_distances!, out, m, points, cutoff, rule, groups, saved;
             workgroupsize, sync, tape=nothing)
         if tape !== nothing
             entry = _RecordedMeshDistance(out, points, m.points, saved)
